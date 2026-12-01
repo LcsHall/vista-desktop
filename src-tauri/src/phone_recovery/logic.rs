@@ -97,6 +97,18 @@ pub const RESTART_COOLDOWN_MS: u64 = 30 * 60 * 1000;
 /// relaunch remembers them).
 pub const RESTART_WINDOW_MS: u64 = 6 * 60 * 60 * 1000;
 pub const RESTART_CAP: usize = 3;
+/// Decision 3 (owner 2026-12-01): a Phone page whose app runs (Streams
+/// loaded) but whose softphone has had no agent for this long is stuck. In a
+/// running app only the first softphone comes up (11-23 diagnosis; owner's
+/// laptop 11-28: ~180 rebuilds over 18 h, none worked), so VISTA restarts
+/// itself once it is safe instead of rebuilding forever.
+pub const SOFTPHONE_STUCK_LIMIT: Duration = Duration::from_secs(360);
+/// ...or once the page asked for a fresh Phone tab this many times in a row
+/// with no working softphone in between (each ask follows the page's own 75 s
+/// recovery giving up; a single Reconnect press never counts as stuck).
+pub const SOFTPHONE_STUCK_ASKS: u32 = 2;
+/// The voice page's path template (path_template of /manage/<company>/voice).
+pub const VOICE_PATH_TPL: &str = "/manage/:id/voice";
 /// A pending restart is re-checked this often.
 pub const RESTART_CHECK: Duration = Duration::from_secs(30);
 /// After a renderer exit a restart waits at least this long (a Windows
@@ -629,13 +641,16 @@ pub enum Trigger {
     Missing,
     /// The page's own reconnect sentinel (3:30 AM refresh, Reconnect, ...).
     PageAsked,
+    /// The page runs but its softphone stays down (Decision 3): never a
+    /// rebuild trigger, only a restart reason.
+    SoftphoneStuck,
 }
 
 impl Trigger {
     /// Only a confirmed dead tab ever sets the restart pending (never a page
     /// that asked, one that stopped answering, or a missing tab).
     pub fn arms_restart(self) -> bool {
-        matches!(self, Trigger::Dead(_) | Trigger::RendererGone(_))
+        matches!(self, Trigger::Dead(_) | Trigger::RendererGone(_) | Trigger::SoftphoneStuck)
     }
 
     pub fn word(self) -> String {
@@ -645,6 +660,7 @@ impl Trigger {
             Trigger::RendererGone(kind) => format!("renderer-gone:{}", process_kind_name(kind)),
             Trigger::Missing => "missing".to_string(),
             Trigger::PageAsked => "page-asked".to_string(),
+            Trigger::SoftphoneStuck => "softphone-stuck".to_string(),
         }
     }
 }
@@ -665,7 +681,7 @@ pub fn unambiguous(t: Trigger) -> bool {
             DeadReason::StillLoading | DeadReason::NavStalled => false,
         },
         Trigger::RendererGone(_) | Trigger::Missing => true,
-        Trigger::Unresponsive | Trigger::PageAsked => false,
+        Trigger::Unresponsive | Trigger::PageAsked | Trigger::SoftphoneStuck => false,
     }
 }
 
@@ -714,6 +730,11 @@ pub fn restart_evidence(t: Trigger, last_class: Option<NavClass>, online: Option
     if online == Some(false) {
         return Evidence::Network;
     }
+    // The page answered alive with its app running: the server answers, and
+    // the stuck softphone lives in this engine.
+    if t == Trigger::SoftphoneStuck {
+        return Evidence::Engine;
+    }
     match last_class {
         Some(NavClass::Server(_)) => return Evidence::Server,
         Some(NavClass::Network) => return Evidence::Network,
@@ -739,6 +760,7 @@ pub fn restart_evidence(t: Trigger, last_class: Option<NavClass>, online: Option
         },
         Trigger::RendererGone(_) => Evidence::Engine,
         Trigger::Unresponsive | Trigger::Missing | Trigger::PageAsked => Evidence::Unclear,
+        Trigger::SoftphoneStuck => Evidence::Engine,
     }
 }
 
@@ -1336,6 +1358,12 @@ pub struct Watch {
     restart: Option<RestartPending>,
     /// BROWSER_PROCESS_EXITED: every web view is gone; only a restart helps.
     engine_gone: bool,
+    /// Decision 3: since when the softphone has been seen down (a voice page
+    /// running with no agent, or a page asking for a fresh tab), and how many
+    /// times the page asked, with no working softphone since. Survives
+    /// rebuilds (the next softphone in this run is the stuck one).
+    stuck_since: Option<Instant>,
+    stuck_asks: u32,
 }
 
 impl Default for Watch {
@@ -1365,6 +1393,8 @@ impl Watch {
             unpinned_logged: false,
             restart: None,
             engine_gone: false,
+            stuck_since: None,
+            stuck_asks: 0,
         }
     }
 
@@ -1754,6 +1784,13 @@ impl Watch {
         // a break, and the softphone works (no restart needed).
         if report.agent && report.is_vista() {
             out.extend(self.agent_ready(gen, sent_at));
+            out.extend(self.softphone_up(sent_at, "agent"));
+        } else if verdict == Verdict::Alive
+            && report.is_vista()
+            && report.streams
+            && report.path_tpl == VOICE_PATH_TPL
+        {
+            out.extend(self.softphone_down(now, "probe"));
         }
         match verdict {
             Verdict::Alive => out.extend(self.on_alive(now)),
@@ -2247,8 +2284,57 @@ impl Watch {
         vec![log_action(format!("restart canceled reason=ready signal={signal}"))]
     }
 
+    /// Decision 3: the softphone was seen down. Arms the restart once it has
+    /// stayed down SOFTPHONE_STUCK_LIMIT, or the page asked for a fresh tab
+    /// SOFTPHONE_STUCK_ASKS times, with no working softphone in between. The
+    /// shell's safety test still decides when (no call or ring, nobody at the
+    /// computer for 10 minutes, an hour on payment screens, the cooldown and
+    /// the cap).
+    fn softphone_down(&mut self, now: Instant, signal: &str) -> Vec<Action> {
+        if self.signout_pending {
+            return Vec::new();
+        }
+        let since = *self.stuck_since.get_or_insert(now);
+        if self.restart.is_some() {
+            return Vec::new();
+        }
+        let down_for = now.saturating_duration_since(since);
+        if down_for < SOFTPHONE_STUCK_LIMIT && self.stuck_asks < SOFTPHONE_STUCK_ASKS {
+            return Vec::new();
+        }
+        let mut out = vec![log_action(format!(
+            "softphone stuck signal={signal} down-for={}s asks={}",
+            down_for.as_secs(),
+            self.stuck_asks
+        ))];
+        out.extend(self.arm_restart(now, Trigger::SoftphoneStuck));
+        out
+    }
+
+    /// The softphone works (its agent is up at `at`): the stuck clock starts
+    /// over, and a restart armed for a stuck softphone before `at` is no
+    /// longer needed.
+    fn softphone_up(&mut self, at: Instant, signal: &str) -> Vec<Action> {
+        self.reset_stuck();
+        let stuck = self
+            .restart
+            .as_ref()
+            .is_some_and(|r| r.trigger == Trigger::SoftphoneStuck && at >= r.armed_at);
+        if !stuck {
+            return Vec::new();
+        }
+        self.restart = None;
+        vec![log_action(format!("restart canceled reason=softphone-up signal={signal}"))]
+    }
+
+    fn reset_stuck(&mut self) {
+        self.stuck_since = None;
+        self.stuck_asks = 0;
+    }
+
     fn go_idle(&mut self) -> Vec<Action> {
         let mut out = Vec::new();
+        self.reset_stuck();
         if let Some(rb) = self.rebuild.take() {
             out.push(log_action(format!("rebuild canceled reason=signed-out id={}", rb.id)));
         }
@@ -2394,6 +2480,7 @@ impl Watch {
         let mut out = Vec::new();
         self.signout_pending = true;
         self.wanted = None;
+        self.reset_stuck();
         if let Some(rb) = self.rebuild.take() {
             out.push(log_action(format!("rebuild canceled reason=signed-out id={}", rb.id)));
         }
@@ -2430,6 +2517,7 @@ impl Watch {
                 return (false, out);
             }
             // Someone else's phone now: ensure replaces the tab, as before.
+            self.reset_stuck();
             self.rebuild = None;
             self.attempts = 0;
             out.push(log_action("ensure owner=changed: rebuild canceled".to_string()));
@@ -2441,6 +2529,9 @@ impl Watch {
             if cur.probe.is_none() && now.saturating_duration_since(cur.nav_started) >= NAV_GRACE {
                 cur.probe_soon(now);
             }
+        }
+        if !same {
+            self.reset_stuck();
         }
         out.push(log_action(format!(
             "ensure proceed owner={}",
@@ -2470,6 +2561,8 @@ impl Watch {
             expedited: true,
         });
         out.push(log_action(format!("page reconnect id={id}")));
+        self.stuck_asks = self.stuck_asks.saturating_add(1);
+        out.extend(self.softphone_down(now, "page-asked"));
         (Some(id), out)
     }
 
@@ -2516,6 +2609,7 @@ impl Watch {
                 if let Some(cur) = self.cur.as_mut() {
                     cur.agent_seen = true;
                 }
+                self.reset_stuck();
                 out.extend(self.restart_ready(state, now));
             }
             "offline" if self.restart.is_some() => {
@@ -4470,5 +4564,158 @@ mod tests {
         assert!(lines.len() > 20, "the scenarios log");
         assert!(lines.iter().any(|l| l.contains("platform:/manage/:id/clients/:id/:x/:n")));
         assert_phi_safe(&lines);
+    }
+
+    // ── Decision 3: a stuck softphone restarts VISTA when safe ──────────
+
+    /// A running voice page: Streams loaded, the hook in, no agent.
+    fn stuck_page() -> String {
+        let mut v = page("p", true, "complete", Some(200));
+        v["c"] = serde_json::Value::Bool(true);
+        v["q"] = serde_json::Value::Bool(true);
+        v.to_string()
+    }
+
+    fn working_page() -> String {
+        let mut v = page("p", true, "complete", Some(200));
+        v["c"] = serde_json::Value::Bool(true);
+        v["q"] = serde_json::Value::Bool(true);
+        v["a"] = serde_json::Value::Bool(true);
+        v.to_string()
+    }
+
+    fn stuck_armed(w: &Watch) -> bool {
+        w.restart.as_ref().is_some_and(|r| r.trigger == Trigger::SoftphoneStuck)
+    }
+
+    #[test]
+    fn softphone_down_six_minutes_arms_the_restart() {
+        let t0 = Instant::now();
+        let mut w = loaded(t0);
+        let a = answer(&mut w, secs(t0, 30), &stuck_page(), false);
+        assert!(!stuck_armed(&w) && !tries_restart(&a), "still starting up");
+        let b = answer(&mut w, secs(t0, 30 + 300), &stuck_page(), false);
+        assert!(!stuck_armed(&w) && !tries_restart(&b), "five minutes is not yet stuck");
+        let c = answer(&mut w, secs(t0, 30 + 360), &stuck_page(), false);
+        assert!(has_log(&c, "softphone stuck signal=probe down-for=360s asks=0"), "{:?}", logs(&c));
+        assert!(has_log(&c, "restart pending reason=softphone-stuck evidence=engine"));
+        assert!(stuck_armed(&w));
+        assert!(tries_restart(&c), "engine evidence asks the shell at once (it applies the safety test)");
+    }
+
+    #[test]
+    fn a_working_softphone_starts_the_stuck_clock_over() {
+        let t0 = Instant::now();
+        let mut w = loaded(t0);
+        let _ = answer(&mut w, secs(t0, 30), &stuck_page(), false);
+        let _ = answer(&mut w, secs(t0, 200), &working_page(), false);
+        let _ = answer(&mut w, secs(t0, 400), &stuck_page(), false);
+        let a = answer(&mut w, secs(t0, 400 + 300), &stuck_page(), false);
+        assert!(!stuck_armed(&w) && !tries_restart(&a), "the clock restarted at 400 s");
+        let _ = answer(&mut w, secs(t0, 400 + 360), &stuck_page(), false);
+        assert!(stuck_armed(&w));
+    }
+
+    #[test]
+    fn the_page_asking_twice_arms_the_restart_once_never_once() {
+        let t0 = Instant::now();
+        let mut w = loaded(t0);
+        let (id, a) = w.on_page_reconnect(secs(t0, 80));
+        assert!(id.is_some());
+        assert!(!stuck_armed(&w) && !tries_restart(&a), "one ask (a Reconnect press) is not stuck");
+        let _ = w.on_webview_created(secs(t0, 82), "tab-2", 2, true);
+        let _ = w.on_hooks(2, true);
+        let (id2, b) = w.on_page_reconnect(secs(t0, 160));
+        assert!(id2.is_some(), "the rebuild still runs while the restart waits");
+        assert!(has_log(&b, "softphone stuck signal=page-asked"), "{:?}", logs(&b));
+        assert!(stuck_armed(&w) && tries_restart(&b));
+    }
+
+    #[test]
+    fn asks_with_a_working_softphone_between_never_add_up() {
+        let t0 = Instant::now();
+        let mut w = loaded(t0);
+        let _ = w.on_page_reconnect(secs(t0, 80));
+        let _ = w.on_webview_created(secs(t0, 82), "tab-2", 2, true);
+        let _ = w.on_hooks(2, true);
+        let _ = w.on_phone_state(secs(t0, 120), "tab-2", "available");
+        let (_, a) = w.on_page_reconnect(secs(t0, 4000));
+        assert!(!stuck_armed(&w) && !tries_restart(&a));
+    }
+
+    #[test]
+    fn the_agent_coming_up_cancels_a_stuck_restart() {
+        let t0 = Instant::now();
+        let mut w = loaded(t0);
+        let _ = answer(&mut w, secs(t0, 30), &stuck_page(), false);
+        let _ = answer(&mut w, secs(t0, 400), &stuck_page(), false);
+        assert!(stuck_armed(&w));
+        let a = answer(&mut w, secs(t0, 460), &working_page(), false);
+        assert!(has_log(&a, "restart canceled reason=softphone-up signal=agent"), "{:?}", logs(&a));
+        assert!(w.restart.is_none());
+    }
+
+    #[test]
+    fn available_cancels_a_stuck_restart() {
+        let t0 = Instant::now();
+        let mut w = loaded(t0);
+        let _ = answer(&mut w, secs(t0, 30), &stuck_page(), false);
+        let _ = answer(&mut w, secs(t0, 400), &stuck_page(), false);
+        assert!(stuck_armed(&w));
+        let a = w.on_phone_state(secs(t0, 410), "tab-1", "available");
+        assert!(has_log(&a, "restart canceled reason=ready signal=available"));
+        assert!(w.restart.is_none());
+    }
+
+    #[test]
+    fn the_agent_never_cancels_a_dead_tab_restart() {
+        let t0 = Instant::now();
+        let mut w = armed(t0);
+        let reason = w.restart_reason();
+        let _ = answer(&mut w, secs(t0, 45), &working_page(), false);
+        assert_eq!(w.restart_reason(), reason, "only a stuck-softphone restart is canceled by the agent alone");
+    }
+
+    #[test]
+    fn other_pages_and_signed_out_never_count_as_stuck() {
+        let t0 = Instant::now();
+        let mut w = loaded(t0);
+        let mut other = serde_json::from_str::<serde_json::Value>(&stuck_page()).unwrap();
+        other["p"] = serde_json::Value::String(format!("/manage/{COMPANY}/clients"));
+        let _ = answer(&mut w, secs(t0, 30), &other.to_string(), false);
+        let _ = answer(&mut w, secs(t0, 900), &other.to_string(), false);
+        assert!(w.restart.is_none(), "not the voice page");
+        // Streams not loaded (no phone seat, a page that never started one).
+        let mut no_streams = serde_json::from_str::<serde_json::Value>(&stuck_page()).unwrap();
+        no_streams["q"] = serde_json::Value::Bool(false);
+        let _ = answer(&mut w, secs(t0, 1000), &no_streams.to_string(), false);
+        let _ = answer(&mut w, secs(t0, 1500), &no_streams.to_string(), false);
+        assert!(w.restart.is_none(), "no softphone was ever started");
+        // Signed out: the clock is gone and nothing arms.
+        let mut v = loaded(t0);
+        let _ = answer(&mut v, secs(t0, 30), &stuck_page(), false);
+        let _ = v.on_signed_out(secs(t0, 100));
+        let _ = answer(&mut v, secs(t0, 500), &stuck_page(), false);
+        assert!(v.restart.is_none());
+    }
+
+    #[test]
+    fn a_new_person_starts_the_stuck_clock_over() {
+        let t0 = Instant::now();
+        let mut w = loaded(t0);
+        let (_, _) = w.on_ensure(t0, OWNER, None);
+        let _ = answer(&mut w, secs(t0, 30), &stuck_page(), false);
+        let (_, _) = w.on_ensure(secs(t0, 300), OTHER, Some(OWNER));
+        let _ = answer(&mut w, secs(t0, 400), &stuck_page(), false);
+        assert!(w.restart.is_none(), "the other person's clock began at 400 s");
+    }
+
+    #[test]
+    fn stuck_restart_evidence_is_the_engine_unless_offline() {
+        assert_eq!(restart_evidence(Trigger::SoftphoneStuck, Some(NavClass::Network), Some(true)), Evidence::Engine);
+        assert_eq!(restart_evidence(Trigger::SoftphoneStuck, None, Some(false)), Evidence::Network);
+        assert!(Trigger::SoftphoneStuck.arms_restart());
+        assert!(!unambiguous(Trigger::SoftphoneStuck), "never clears a call flag");
+        assert_eq!(Trigger::SoftphoneStuck.word(), "softphone-stuck");
     }
 }
