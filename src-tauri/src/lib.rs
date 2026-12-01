@@ -1601,6 +1601,7 @@ fn decide_new_window(app: &AppHandle, from: &str, url: Url) -> NewWindowResponse
         return NewWindowResponse::Deny;
     }
     if url.as_str().starts_with(AGENT_READY_SENTINEL) {
+        phone_recovery::agent_ready(from);
         later(app, close_login_window);
         return NewWindowResponse::Deny;
     }
