@@ -104,9 +104,13 @@ pub const RESTART_CAP: usize = 3;
 /// itself once it is safe instead of rebuilding forever.
 pub const SOFTPHONE_STUCK_LIMIT: Duration = Duration::from_secs(360);
 /// ...or once the page asked for a fresh Phone tab this many times in a row
-/// with no working softphone in between (each ask follows the page's own 75 s
-/// recovery giving up; a single Reconnect press never counts as stuck).
+/// with no working softphone in between (an ask follows the page's own
+/// recovery giving up, a softphone error, the 12-hour sign-in ending, or a
+/// Reconnect press; a single ask never counts as stuck).
 pub const SOFTPHONE_STUCK_ASKS: u32 = 2;
+/// A gap this long between two "softphone down" sightings (sleep, an unpinned
+/// tab, late answers) means nobody watched in between: the clock starts over.
+pub const SOFTPHONE_DOWN_GAP: Duration = Duration::from_secs(140);
 /// The voice page's path template (path_template of /manage/<company>/voice).
 pub const VOICE_PATH_TPL: &str = "/manage/:id/voice";
 /// A pending restart is re-checked this often.
@@ -1364,6 +1368,14 @@ pub struct Watch {
     /// rebuilds (the next softphone in this run is the stuck one).
     stuck_since: Option<Instant>,
     stuck_asks: u32,
+    /// The last "softphone down" sighting (for SOFTPHONE_DOWN_GAP).
+    stuck_last: Option<Instant>,
+    /// A softphone worked earlier in this run of the app (never cleared until
+    /// the process exits). Only then is a softphone that stays down the stuck
+    /// kind a restart cures ("only the first softphone in a run comes up"); a
+    /// first one that never came up (Connect down, no Connect user, a sign-in
+    /// that needs a person) is left to the page.
+    run_agent_seen: bool,
 }
 
 impl Default for Watch {
@@ -1395,6 +1407,8 @@ impl Watch {
             engine_gone: false,
             stuck_since: None,
             stuck_asks: 0,
+            stuck_last: None,
+            run_agent_seen: false,
         }
     }
 
@@ -2291,9 +2305,16 @@ impl Watch {
     /// computer for 10 minutes, an hour on payment screens, the cooldown and
     /// the cap).
     fn softphone_down(&mut self, now: Instant, signal: &str) -> Vec<Action> {
-        if self.signout_pending {
+        if self.signout_pending || !self.run_agent_seen || self.last_online == Some(false) {
             return Vec::new();
         }
+        let gap = self
+            .stuck_last
+            .is_some_and(|t| now.saturating_duration_since(t) > SOFTPHONE_DOWN_GAP);
+        if gap {
+            self.stuck_since = None;
+        }
+        self.stuck_last = Some(now);
         let since = *self.stuck_since.get_or_insert(now);
         if self.restart.is_some() {
             return Vec::new();
@@ -2316,6 +2337,7 @@ impl Watch {
     /// longer needed.
     fn softphone_up(&mut self, at: Instant, signal: &str) -> Vec<Action> {
         self.reset_stuck();
+        self.run_agent_seen = true;
         let stuck = self
             .restart
             .as_ref()
@@ -2330,6 +2352,16 @@ impl Watch {
     fn reset_stuck(&mut self) {
         self.stuck_since = None;
         self.stuck_asks = 0;
+        self.stuck_last = None;
+    }
+
+    /// The page's AGENT_READY sentinel from `label`: the right person's
+    /// softphone just came up (the page sends it only then).
+    pub fn on_agent_ready(&mut self, now: Instant, label: &str) -> Vec<Action> {
+        if !self.cur.as_ref().is_some_and(|c| c.label == label) {
+            return Vec::new();
+        }
+        self.softphone_up(now, "agent-ready")
     }
 
     fn go_idle(&mut self) -> Vec<Action> {
@@ -2610,6 +2642,7 @@ impl Watch {
                     cur.agent_seen = true;
                 }
                 self.reset_stuck();
+                self.run_agent_seen = true;
                 out.extend(self.restart_ready(state, now));
             }
             "offline" if self.restart.is_some() => {
@@ -4584,6 +4617,25 @@ mod tests {
         v.to_string()
     }
 
+    /// A loaded Phone tab whose first softphone worked (probe at 25 s).
+    fn loaded_up(t0: Instant) -> Watch {
+        let mut w = loaded(t0);
+        let _ = answer(&mut w, secs(t0, 25), &working_page(), false);
+        w
+    }
+
+    /// Stuck answers every minute from `from` to `to` seconds (both ends);
+    /// the actions of the last one.
+    fn down_every_minute(w: &mut Watch, t0: Instant, from: u64, to: u64) -> Vec<Action> {
+        let mut last = Vec::new();
+        let mut t = from;
+        while t <= to {
+            last = answer(w, secs(t0, t), &stuck_page(), false);
+            t += 60;
+        }
+        last
+    }
+
     fn stuck_armed(w: &Watch) -> bool {
         w.restart.as_ref().is_some_and(|r| r.trigger == Trigger::SoftphoneStuck)
     }
@@ -4591,12 +4643,10 @@ mod tests {
     #[test]
     fn softphone_down_six_minutes_arms_the_restart() {
         let t0 = Instant::now();
-        let mut w = loaded(t0);
-        let a = answer(&mut w, secs(t0, 30), &stuck_page(), false);
-        assert!(!stuck_armed(&w) && !tries_restart(&a), "still starting up");
-        let b = answer(&mut w, secs(t0, 30 + 300), &stuck_page(), false);
-        assert!(!stuck_armed(&w) && !tries_restart(&b), "five minutes is not yet stuck");
-        let c = answer(&mut w, secs(t0, 30 + 360), &stuck_page(), false);
+        let mut w = loaded_up(t0);
+        let a = down_every_minute(&mut w, t0, 30, 330);
+        assert!(!stuck_armed(&w) && !tries_restart(&a), "five minutes is not yet stuck");
+        let c = answer(&mut w, secs(t0, 390), &stuck_page(), false);
         assert!(has_log(&c, "softphone stuck signal=probe down-for=360s asks=0"), "{:?}", logs(&c));
         assert!(has_log(&c, "restart pending reason=softphone-stuck evidence=engine"));
         assert!(stuck_armed(&w));
@@ -4606,20 +4656,19 @@ mod tests {
     #[test]
     fn a_working_softphone_starts_the_stuck_clock_over() {
         let t0 = Instant::now();
-        let mut w = loaded(t0);
-        let _ = answer(&mut w, secs(t0, 30), &stuck_page(), false);
+        let mut w = loaded_up(t0);
+        let _ = down_every_minute(&mut w, t0, 30, 150);
         let _ = answer(&mut w, secs(t0, 200), &working_page(), false);
-        let _ = answer(&mut w, secs(t0, 400), &stuck_page(), false);
-        let a = answer(&mut w, secs(t0, 400 + 300), &stuck_page(), false);
-        assert!(!stuck_armed(&w) && !tries_restart(&a), "the clock restarted at 400 s");
-        let _ = answer(&mut w, secs(t0, 400 + 360), &stuck_page(), false);
+        let a = down_every_minute(&mut w, t0, 260, 560);
+        assert!(!stuck_armed(&w) && !tries_restart(&a), "the clock restarted at 260 s");
+        let _ = answer(&mut w, secs(t0, 620), &stuck_page(), false);
         assert!(stuck_armed(&w));
     }
 
     #[test]
     fn the_page_asking_twice_arms_the_restart_once_never_once() {
         let t0 = Instant::now();
-        let mut w = loaded(t0);
+        let mut w = loaded_up(t0);
         let (id, a) = w.on_page_reconnect(secs(t0, 80));
         assert!(id.is_some());
         assert!(!stuck_armed(&w) && !tries_restart(&a), "one ask (a Reconnect press) is not stuck");
@@ -4634,7 +4683,7 @@ mod tests {
     #[test]
     fn asks_with_a_working_softphone_between_never_add_up() {
         let t0 = Instant::now();
-        let mut w = loaded(t0);
+        let mut w = loaded_up(t0);
         let _ = w.on_page_reconnect(secs(t0, 80));
         let _ = w.on_webview_created(secs(t0, 82), "tab-2", 2, true);
         let _ = w.on_hooks(2, true);
@@ -4646,9 +4695,8 @@ mod tests {
     #[test]
     fn the_agent_coming_up_cancels_a_stuck_restart() {
         let t0 = Instant::now();
-        let mut w = loaded(t0);
-        let _ = answer(&mut w, secs(t0, 30), &stuck_page(), false);
-        let _ = answer(&mut w, secs(t0, 400), &stuck_page(), false);
+        let mut w = loaded_up(t0);
+        let _ = down_every_minute(&mut w, t0, 30, 390);
         assert!(stuck_armed(&w));
         let a = answer(&mut w, secs(t0, 460), &working_page(), false);
         assert!(has_log(&a, "restart canceled reason=softphone-up signal=agent"), "{:?}", logs(&a));
@@ -4658,9 +4706,8 @@ mod tests {
     #[test]
     fn available_cancels_a_stuck_restart() {
         let t0 = Instant::now();
-        let mut w = loaded(t0);
-        let _ = answer(&mut w, secs(t0, 30), &stuck_page(), false);
-        let _ = answer(&mut w, secs(t0, 400), &stuck_page(), false);
+        let mut w = loaded_up(t0);
+        let _ = down_every_minute(&mut w, t0, 30, 390);
         assert!(stuck_armed(&w));
         let a = w.on_phone_state(secs(t0, 410), "tab-1", "available");
         assert!(has_log(&a, "restart canceled reason=ready signal=available"));
@@ -4679,7 +4726,7 @@ mod tests {
     #[test]
     fn other_pages_and_signed_out_never_count_as_stuck() {
         let t0 = Instant::now();
-        let mut w = loaded(t0);
+        let mut w = loaded_up(t0);
         let mut other = serde_json::from_str::<serde_json::Value>(&stuck_page()).unwrap();
         other["p"] = serde_json::Value::String(format!("/manage/{COMPANY}/clients"));
         let _ = answer(&mut w, secs(t0, 30), &other.to_string(), false);
@@ -4692,7 +4739,7 @@ mod tests {
         let _ = answer(&mut w, secs(t0, 1500), &no_streams.to_string(), false);
         assert!(w.restart.is_none(), "no softphone was ever started");
         // Signed out: the clock is gone and nothing arms.
-        let mut v = loaded(t0);
+        let mut v = loaded_up(t0);
         let _ = answer(&mut v, secs(t0, 30), &stuck_page(), false);
         let _ = v.on_signed_out(secs(t0, 100));
         let _ = answer(&mut v, secs(t0, 500), &stuck_page(), false);
@@ -4702,7 +4749,7 @@ mod tests {
     #[test]
     fn a_new_person_starts_the_stuck_clock_over() {
         let t0 = Instant::now();
-        let mut w = loaded(t0);
+        let mut w = loaded_up(t0);
         let (_, _) = w.on_ensure(t0, OWNER, None);
         let _ = answer(&mut w, secs(t0, 30), &stuck_page(), false);
         let (_, _) = w.on_ensure(secs(t0, 300), OTHER, Some(OWNER));
@@ -4717,5 +4764,85 @@ mod tests {
         assert!(Trigger::SoftphoneStuck.arms_restart());
         assert!(!unambiguous(Trigger::SoftphoneStuck), "never clears a call flag");
         assert_eq!(Trigger::SoftphoneStuck.word(), "softphone-stuck");
+    }
+
+    #[test]
+    fn a_first_softphone_that_never_came_up_is_left_to_the_page() {
+        let t0 = Instant::now();
+        let mut w = loaded(t0);
+        let mut t = 30;
+        let mut tried = false;
+        while t <= 420 {
+            let a = answer(&mut w, secs(t0, t), &stuck_page(), false);
+            tried |= tries_restart(&a);
+            t += 60;
+        }
+        let (_, b) = w.on_page_reconnect(secs(t0, 430));
+        assert!(w.restart.is_none() && !tried && !tries_restart(&b),
+            "Connect down or no Connect user: a restart cures nothing");
+    }
+
+    #[test]
+    fn a_sleep_gap_starts_the_stuck_clock_over() {
+        let t0 = Instant::now();
+        let mut w = loaded_up(t0);
+        let _ = answer(&mut w, secs(t0, 30), &stuck_page(), false);
+        // Ten hours asleep: the first answer after waking is not 10 h down.
+        let a = answer(&mut w, secs(t0, 36_000), &stuck_page(), false);
+        assert!(w.restart.is_none() && !tries_restart(&a), "{:?}", logs(&a));
+        let mut t = 36_000;
+        while t < 36_000 + 360 {
+            t += 60;
+            let _ = answer(&mut w, secs(t0, t), &stuck_page(), false);
+        }
+        assert!(stuck_armed(&w), "six watched minutes after waking");
+    }
+
+    #[test]
+    fn offline_never_counts_as_stuck() {
+        let t0 = Instant::now();
+        let mut w = loaded_up(t0);
+        let mut off = serde_json::from_str::<serde_json::Value>(&stuck_page()).unwrap();
+        off["o"] = serde_json::Value::Bool(false);
+        let mut t = 30;
+        while t < 1000 {
+            let _ = answer(&mut w, secs(t0, t), &off.to_string(), false);
+            t += 60;
+        }
+        assert!(w.restart.is_none());
+    }
+
+    #[test]
+    fn the_agent_ready_sentinel_starts_the_clock_over() {
+        let t0 = Instant::now();
+        let mut w = loaded(t0);
+        let _ = w.on_agent_ready(secs(t0, 20), "tab-1");
+        let _ = w.on_page_reconnect(secs(t0, 80));
+        let _ = w.on_webview_created(secs(t0, 82), "tab-2", 2, true);
+        let _ = w.on_hooks(2, true);
+        let _ = w.on_agent_ready(secs(t0, 120), "tab-2");
+        let (_, a) = w.on_page_reconnect(secs(t0, 200));
+        assert!(w.restart.is_none() && !tries_restart(&a), "a working softphone between the asks");
+        let _ = w.on_webview_created(secs(t0, 202), "tab-3", 3, true);
+        let _ = w.on_hooks(3, true);
+        let (_, b) = w.on_page_reconnect(secs(t0, 300));
+        assert!(stuck_armed(&w) && tries_restart(&b));
+        let c = w.on_agent_ready(secs(t0, 330), "tab-3");
+        assert!(has_log(&c, "restart canceled reason=softphone-up signal=agent-ready"));
+        assert!(w.restart.is_none());
+        // Another tab's sentinel changes nothing.
+        let d = w.on_agent_ready(secs(t0, 340), "tab-9");
+        assert!(d.is_empty());
+    }
+
+    #[test]
+    fn a_pending_dead_tab_restart_is_left_alone_by_a_stuck_softphone() {
+        let t0 = Instant::now();
+        let mut w = armed(t0);
+        let reason = w.restart_reason();
+        let _ = w.on_agent_ready(secs(t0, 40), "tab-1");
+        let _ = answer(&mut w, secs(t0, 50), &stuck_page(), false);
+        let _ = answer(&mut w, secs(t0, 500), &stuck_page(), false);
+        assert_eq!(w.restart_reason(), reason);
     }
 }
