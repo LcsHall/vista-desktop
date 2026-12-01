@@ -1,6 +1,6 @@
 [package]
 name = "vista-platform"
-version = "0.3.4"
+version = "0.3.5"
 description = "Vista Platform desktop app"
 authors = ["Vista Interface"]
 edition = "2021"
@@ -60,14 +60,25 @@ webview2-com = "0.38"
 # The Phone-tab recovery's "only when safe" restart (v0.3.3) reads Windows idle
 # time and the shutdown flag: Win32_UI_Input_KeyboardAndMouse =
 # GetLastInputInfo, Win32_System_SystemInformation = GetTickCount,
-# Win32_UI_WindowsAndMessaging = GetSystemMetrics(SM_SHUTTINGDOWN). windows
-# 0.61 has no optional dependencies, so features never change Cargo.lock.
+# Win32_UI_WindowsAndMessaging = GetSystemMetrics(SM_SHUTTINGDOWN).
+# Headset call button (headset.rs, owner 2026-11-20): HID telephony on USB
+# headset adapters and USB phones (hid.dll + device interface lists + file
+# handles), and the Windows Bluetooth experiment (CallControl, COM init).
+# windows 0.61 has no optional dependencies, so features never change Cargo.lock.
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_Power",
     "Win32_System_SystemInformation",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_Devices_HumanInterfaceDevice",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Storage_FileSystem",
+    "Win32_Security",
+    "Win32_System_IO",
+    "Win32_System_Com",
+    "Foundation",
+    "Media_Devices",
 ] }
 
 [features]
