@@ -30,186 +30,14 @@ use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tauri::AppHandle;
 
-// ─── What a press is ─────────────────────────────────────────────────
-
-/// A headset button press, before VISTA's call state gives it a meaning.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Press {
-    /// The call button's tap (Hook Switch changed, or the Bluetooth
-    /// headset asked to answer or hang up).
-    Call,
-    /// A dedicated "reject" control (Telephony Line Busy Tone, 0x97): Poly's
-    /// 2-second press, if the adapter reports it that way.
-    Reject,
-    /// Telephony Drop (0x26): "disconnects the active call". Rejects while
-    /// ringing, otherwise behaves like the call button.
-    Drop,
-}
-
-/// VISTA's call state at this desk, as the shell knows it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CallState {
-    /// A call is ringing at this desk (the pop-up's RINGING).
-    pub ringing: bool,
-    /// A call is live at this desk (CALL_ACTIVE).
-    pub active: bool,
-}
-
-/// The headset lights VISTA drives.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Lights {
-    pub ring: bool,
-    pub off_hook: bool,
-    pub mute: bool,
-}
-
-/// The lights for a call state. `mute` is only the headset's own mute,
-/// echoed back so a headset that waits for the host keeps muting (owner
-/// 2026-11-20: mute stays on the headset; VISTA's screen doesn't mirror it).
-pub fn lights_for(state: CallState, mute: bool) -> Lights {
-    Lights {
-        ring: state.ringing && !state.active,
-        off_hook: state.active,
-        mute: state.active && mute,
-    }
-}
-
-/// Two presses closer than this are one press: a button's release, a
-/// bounce, or the same press seen by two routes.
-pub const MIN_GAP: Duration = Duration::from_millis(700);
-/// Right after VISTA's call goes live, a headset may briefly report on-hook
-/// (the tSIP softphone project saw it on Jabra Link adapters). Not a hang-up.
-pub const SETTLE: Duration = Duration::from_millis(1200);
-/// The page's call signals come in bursts: a ring starts as "call active" a
-/// moment before "ringing", and a missed ring ends the same way round. The
-/// headset hears the state once it has held still this long.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub const STATE_SETTLE: Duration = Duration::from_millis(250);
-
-/// Turns one device's Hook Switch reports into presses.
-///
-/// Teams-style headsets keep a hook state that follows the Off-Hook light the
-/// host sets, and flip it when the person presses. So a change is a press only
-/// when the headset now DIFFERS from the light we set; a change that merely
-/// catches up with our light (sooner or later, even inside a report about
-/// Mute) is not. The worst case is a lost tap, never a call hung up by
-/// another button. A momentary (relative) Hook Switch counts its press only,
-/// not its release. What a press does is decided by VISTA's call state, never
-/// by the bit's value.
-#[derive(Debug, Default)]
-pub struct HookTracker {
-    last: Option<bool>,
-    light: bool,
-    live_since: Option<Instant>,
-    momentary: bool,
-}
-
-impl HookTracker {
-    /// `momentary`: the Hook Switch is a relative control (press, release).
-    pub fn new(momentary: bool) -> Self {
-        HookTracker {
-            momentary,
-            ..Default::default()
-        }
-    }
-
-    /// What the device is assumed to report right now: on-hook when VISTA
-    /// first opens it, so the very first press after the app starts counts.
-    pub fn assume(&mut self, off_hook: bool) {
-        self.last = Some(off_hook);
-    }
-
-    /// The Off-Hook light is now `off_hook`.
-    pub fn sent(&mut self, off_hook: bool) {
-        self.light = off_hook;
-    }
-
-    /// VISTA's call went live (`true`) or is over (`false`).
-    pub fn call_live(&mut self, live: bool, now: Instant) {
-        self.live_since = if live { Some(now) } else { None };
-    }
-
-    /// A report carrying the Hook Switch bit arrived. True when it is a press.
-    pub fn report(&mut self, off_hook: bool, now: Instant) -> bool {
-        let Some(prev) = self.last else {
-            self.last = Some(off_hook);
-            return false;
-        };
-        if prev == off_hook {
-            return false; // unchanged: the report was about another control
-        }
-        if self.momentary {
-            self.last = Some(off_hook);
-            return off_hook; // the press, not the release
-        }
-        if off_hook == self.light {
-            // The headset caught up with the light we set: nobody pressed.
-            self.last = Some(off_hook);
-            return false;
-        }
-        if let Some(at) = self.live_since {
-            if !off_hook && now.duration_since(at) < SETTLE {
-                // A glitch right after the call went live: keep the state we
-                // had, so the headset returning to off-hook isn't a press.
-                return false;
-            }
-        }
-        self.last = Some(off_hook);
-        true
-    }
-}
-
-/// One gate for every press from every route and device.
-#[derive(Debug, Default)]
-pub struct PressGate {
-    last: Option<Instant>,
-}
-
-impl PressGate {
-    pub fn allow(&mut self, now: Instant) -> bool {
-        if let Some(at) = self.last {
-            if now.duration_since(at) < MIN_GAP {
-                return false;
-            }
-        }
-        self.last = Some(now);
-        true
-    }
-}
-
-/// What a press means right now: "call" or "reject", the two kinds the page
-/// understands. A Drop rejects while ringing and otherwise acts as the call
-/// button.
-pub fn press_kind(press: Press, ringing: bool) -> &'static str {
-    match press {
-        Press::Call => "call",
-        Press::Reject => "reject",
-        Press::Drop if ringing => "reject",
-        Press::Drop => "call",
-    }
-}
-
-/// The script the shell runs in the Phone tab for a press. The page's own
-/// hook decides when it exists (it knows transfers and holds). Pages from
-/// before the hook (the web part not deployed yet) still answer and pass on
-/// through the pop-up's live hooks; a hang-up needs the page's hook.
-pub fn press_script(kind: &str, ringing_contact: Option<&str>) -> String {
-    let k = serde_json::Value::String(kind.to_string()).to_string();
-    let id = ringing_contact
-        .map(|s| serde_json::Value::String(s.to_string()).to_string())
-        .unwrap_or_else(|| "null".to_string());
-    format!(
-        "try{{var w=window,k={k},id={id};\
-if(typeof w.__VISTA_HEADSET_BUTTON==='function'){{w.__VISTA_HEADSET_BUTTON(k,id)}}\
-else if(id&&k==='call'&&typeof w.__VISTA_ANSWER_CALL==='function'){{w.__VISTA_ANSWER_CALL(id)}}\
-else if(id&&k==='reject'&&typeof w.__VISTA_IGNORE_CALL==='function'){{w.__VISTA_IGNORE_CALL(id)}}\
-}}catch(e){{}}"
-    )
-}
+// The pure rules (presses, lights, the hook tracker, Line Busy Tone pairing):
+// headset/logic.rs, tested in CI through tests/headset_logic.rs.
+mod logic;
+pub use logic::*;
 
 // ─── Log (headset.log; no caller details, ever) ─────────────────────
 
@@ -240,7 +68,7 @@ pub fn log(msg: impl AsRef<str>) {
 
 // ─── Wiring ─────────────────────────────────────────────────────────
 
-static GATE: Mutex<PressGate> = Mutex::new(PressGate { last: None });
+static GATE: Mutex<PressGate> = Mutex::new(PressGate::new());
 static LAST_STATE: Mutex<Option<CallState>> = Mutex::new(None);
 
 /// Start both routes. Called once from the app's setup.
@@ -315,7 +143,10 @@ fn fire(app: &AppHandle, press: Press, source: &str) {
 
 #[cfg(windows)]
 mod hid {
-    use super::{fire, lights_for, log, CallState, HookTracker, Lights, Press};
+    use super::{
+        fire, lights_for, log, Buttons, CallState, Carries, Lights, Press, BUSY_PAIR,
+        TEL_DROP, TEL_FLASH, TEL_HOOK_SWITCH, TEL_LINE_BUSY_TONE, TEL_PHONE_MUTE,
+    };
     use std::collections::{HashMap, HashSet};
     use std::sync::mpsc::{self, RecvTimeoutError};
     use std::sync::{Arc, Mutex, OnceLock};
@@ -343,11 +174,6 @@ mod hid {
     const PAGE_TELEPHONY: u16 = 0x0B;
     const TEL_PHONE: u16 = 0x01;
     const TEL_HEADSET: u16 = 0x05;
-    const TEL_HOOK_SWITCH: u16 = 0x20;
-    const TEL_FLASH: u16 = 0x21;
-    const TEL_DROP: u16 = 0x26;
-    const TEL_PHONE_MUTE: u16 = 0x2F;
-    const TEL_LINE_BUSY_TONE: u16 = 0x97;
     const LED_MUTE: u16 = 0x09;
     const LED_OFF_HOOK: u16 = 0x17;
     const LED_RING: u16 = 0x18;
@@ -417,12 +243,8 @@ mod hid {
     }
 
     struct DevState {
-        hook: HookTracker,
-        mute: bool,
-        mute_bit: bool,
-        busy_bit: bool,
-        drop_bit: bool,
-        flash_bit: bool,
+        /// Hook tracker, the headset's own mute, button memory.
+        buttons: Buttons,
         /// The lights last set (None: never set since opened = all off).
         lights: Option<Lights>,
         state: CallState,
@@ -532,14 +354,15 @@ mod hid {
         let mut st = dev.st.lock().unwrap_or_else(|e| e.into_inner());
         if state != st.state {
             if state.active != st.state.active {
-                st.hook.call_live(state.active, now);
+                st.buttons.hook.call_live(state.active, now);
             }
-            // Every ring and every call starts unmuted.
-            st.mute = false;
+            // Every ring and every call starts unmuted; a held Line Busy
+            // Tone press has nothing left to reject.
+            st.buttons.new_state();
             remember_mute(&dev.path, None);
         }
         st.state = state;
-        let lights = lights_for(state, st.mute);
+        let lights = lights_for(state, st.buttons.mute);
         write_lights(dev, &mut st, lights, false);
     }
 
@@ -558,7 +381,7 @@ mod hid {
             // No lights to set: VISTA's call state still tells the hook
             // tracker what a "catching up" report would look like.
             st.lights = Some(lights);
-            st.hook.sent(lights.off_hook);
+            st.buttons.hook.sent(lights.off_hook);
             return;
         };
         let len = dev.caps.OutputReportByteLength as usize;
@@ -631,7 +454,7 @@ mod hid {
             "{}: lights ring={} off_hook={} mute={}",
             dev.name, lights.ring, lights.off_hook, lights.mute
         ));
-        st.hook.sent(lights.off_hook);
+        st.buttons.hook.sent(lights.off_hook);
         st.lights = Some(lights);
     }
 
@@ -735,12 +558,12 @@ mod hid {
                         // Seen mid-call (a replug, a wake): it keeps the mute
                         // the person chose, and the state of the call.
                         let mut st = dev.st.lock().unwrap_or_else(|e| e.into_inner());
-                        st.hook.assume(current.active);
+                        st.buttons.hook.assume(current.active);
                         st.state = current;
-                        st.mute = current.active && remembered_mute(&key);
+                        st.buttons.mute = current.active && remembered_mute(&key);
                         if current.active {
-                            st.hook.call_live(true, Instant::now());
-                            let lights = lights_for(current, st.mute);
+                            st.buttons.hook.call_live(true, Instant::now());
+                            let lights = lights_for(current, st.buttons.mute);
                             write_lights(&dev, &mut st, lights, false);
                         } else if current.ringing {
                             let lights = lights_for(current, false);
@@ -885,12 +708,7 @@ mod hid {
             outputs: outs,
             pre,
             st: Mutex::new(DevState {
-                hook: HookTracker::new(hook.is_some_and(|h| !h.absolute)),
-                mute: false,
-                mute_bit: false,
-                busy_bit: false,
-                drop_bit: false,
-                flash_bit: false,
+                buttons: Buttons::new(hook.is_some_and(|h| !h.absolute)),
                 lights: None,
                 state: CallState::default(),
                 logged: HashMap::new(),
@@ -1050,13 +868,9 @@ mod hid {
         let report_id = report.first().copied().unwrap_or(0);
         let everything = all_pressed(dev, report, max);
         let tel = pressed(dev, report, max);
-        let has = |u: u16| tel.as_ref().is_some_and(|t| t.contains(&u));
         let mine =
             |a: Option<InputAt>| tel.is_some() && a.is_some_and(|a| a.report_id == report_id);
         let now = Instant::now();
-        // Reject / Drop first: when one report carries both, the gate keeps
-        // the first press, and passing a call on must win over answering it.
-        let mut presses: Vec<Press> = Vec::new();
         let mut st = dev.st.lock().unwrap_or_else(|e| e.into_inner());
         // The log keeps a report only when it shows something new.
         let changed = st.logged.get(&report_id) != Some(&everything);
@@ -1064,63 +878,29 @@ mod hid {
             st.logged.insert(report_id, everything.clone());
         }
         let state = st.state;
-        if mine(dev.busy) {
-            let bit = has(TEL_LINE_BUSY_TONE);
-            if bit && !st.busy_bit {
-                presses.push(Press::Reject);
-            }
-            st.busy_bit = bit;
+        let carries = Carries {
+            hook: mine(dev.hook),
+            mute: mine(dev.mute),
+            mute_absolute: dev.mute.is_some_and(|a| a.absolute),
+            busy: mine(dev.busy),
+            drop: mine(dev.drop),
+            flash: mine(dev.flash),
+        };
+        let out = st
+            .buttons
+            .report(carries, tel.as_deref().unwrap_or(&[]), state, now);
+        if out.mute_changed {
+            let mute = st.buttons.mute;
+            remember_mute(&dev.path, Some(mute));
+            // Echo the headset's own mute back to it (owner 2026-11-20:
+            // mute stays on the headset; VISTA's screen doesn't mirror it).
+            let lights = lights_for(st.state, mute);
+            write_lights(dev, &mut st, lights, false);
         }
-        if mine(dev.drop) {
-            let bit = has(TEL_DROP);
-            if bit && !st.drop_bit {
-                presses.push(Press::Drop);
-            }
-            st.drop_bit = bit;
-        }
-        if mine(dev.hook) && st.hook.report(has(TEL_HOOK_SWITCH), now) {
-            presses.push(Press::Call);
-        }
-        let mut flash = false;
-        if mine(dev.flash) {
-            let bit = has(TEL_FLASH);
-            // Poly's 2-second Mute press ("hold" / "switch calls"): logged
-            // only. Holding a call from the headset is not a VISTA feature.
-            flash = bit && !st.flash_bit;
-            st.flash_bit = bit;
-        }
-        if mine(dev.mute) {
-            let bit = has(TEL_PHONE_MUTE);
-            // Mute only means something on a live call; between calls it is
-            // ignored (every call starts unmuted).
-            if st.state.active {
-                let absolute = dev.mute.is_some_and(|a| a.absolute);
-                let before = st.mute;
-                if absolute {
-                    st.mute = bit; // an on/off control reports the state itself
-                } else if bit && !st.mute_bit {
-                    st.mute = !st.mute;
-                }
-                if st.mute != before {
-                    remember_mute(&dev.path, Some(st.mute));
-                    // Echo the headset's own mute back to it (owner 2026-11-20:
-                    // mute stays on the headset; VISTA's screen doesn't mirror it).
-                    let lights = lights_for(st.state, st.mute);
-                    write_lights(dev, &mut st, lights, false);
-                }
-            }
-            st.mute_bit = bit;
-        }
-        if presses.contains(&Press::Call)
-            && !presses.contains(&Press::Reject)
-            && !presses.contains(&Press::Drop)
-            && st.state.ringing
-            && !st.state.active
-        {
+        if out.answering {
             // Answering: tell the headset at once, as Teams does. A headset
             // waiting for that answer could otherwise drop back on-hook before
             // the call connects, which would read as a second press.
-            st.hook.call_live(true, now);
             let lights = Lights {
                 ring: false,
                 off_hook: true,
@@ -1128,6 +908,7 @@ mod hid {
             };
             write_lights(dev, &mut st, lights, false);
         }
+        let presses = out.presses;
         drop(st);
         if changed || !presses.is_empty() {
             log(format!(
@@ -1135,8 +916,30 @@ mod hid {
                 dev.name, state.ringing, state.active
             ));
         }
-        if flash {
+        if out.flash {
             log(format!("{}: flash (hold) pressed: not used", dev.name));
+        }
+        if let Some(note) = out.busy_note {
+            log(format!("{}: {note}", dev.name));
+        }
+        if let Some(at) = out.hold {
+            // Line Busy Tone while the call rings: a reject only if the
+            // handset doesn't go off-hook with it (Yealink MP45 answering).
+            let held = Arc::clone(dev);
+            let app = app.clone();
+            let _ = std::thread::Builder::new()
+                .name("headset-hid-busy".into())
+                .spawn(move || {
+                    std::thread::sleep(BUSY_PAIR);
+                    let mut st = held.st.lock().unwrap_or_else(|e| e.into_inner());
+                    let state = st.state;
+                    if !st.buttons.busy_expired(at, state) {
+                        return; // it came with the handset lifted, or the ring is over
+                    }
+                    drop(st);
+                    log(format!("{}: line busy alone: reject", held.name));
+                    fire(&app, Press::Reject, "usb headset");
+                });
         }
         if presses.is_empty() {
             return;
@@ -1154,7 +957,7 @@ mod hid {
                 if st.state.ringing && !st.state.active {
                     return;
                 }
-                let lights = lights_for(st.state, st.mute);
+                let lights = lights_for(st.state, st.buttons.mute);
                 write_lights(&resync, &mut st, lights, true);
             });
         for press in presses {
@@ -1379,221 +1182,5 @@ mod call_control {
             }
             prev = state;
         }
-    }
-}
-
-// ─── Tests (the pure parts; the Win32 I/O needs a real headset) ─────
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn at(base: Instant, ms: u64) -> Instant {
-        base + Duration::from_millis(ms)
-    }
-
-    #[test]
-    fn first_report_after_assume_counts() {
-        let t0 = Instant::now();
-        let mut h = HookTracker::new(false);
-        h.assume(false);
-        assert!(h.report(true, at(t0, 0)), "idle → off-hook is a press");
-    }
-
-    #[test]
-    fn unknown_start_never_presses() {
-        let t0 = Instant::now();
-        let mut h = HookTracker::new(false);
-        assert!(
-            !h.report(true, at(t0, 0)),
-            "first report only teaches the state"
-        );
-        assert!(
-            !h.report(false, at(t0, 50)),
-            "back to the light (on-hook) is catching up, not a press"
-        );
-        assert!(h.report(true, at(t0, 100)), "away from the light counts");
-    }
-
-    #[test]
-    fn unchanged_bit_is_not_a_press() {
-        let t0 = Instant::now();
-        let mut h = HookTracker::new(false);
-        h.assume(false);
-        assert!(!h.report(false, at(t0, 10)));
-        assert!(h.report(true, at(t0, 20)));
-        assert!(
-            !h.report(true, at(t0, 30)),
-            "a report about another control"
-        );
-    }
-
-    #[test]
-    fn catching_up_with_our_light_is_never_a_press_however_late() {
-        let t0 = Instant::now();
-        let mut h = HookTracker::new(false);
-        h.assume(true); // on a call; the caller hangs up
-        h.sent(false);
-        assert!(
-            !h.report(false, at(t0, 30_000)),
-            "the headset following Off-Hook = 0, even 30 s later"
-        );
-        // A real press later is a press again.
-        assert!(h.report(true, at(t0, 40_000)));
-    }
-
-    #[test]
-    fn a_mute_press_never_hangs_up() {
-        // Reviewer's case: VISTA set Off-Hook (call answered on screen); a
-        // Teams-style adapter went off-hook without a report. 40 s later the
-        // receptionist presses Mute, and that report carries Hook = 1.
-        let t0 = Instant::now();
-        let mut h = HookTracker::new(false);
-        h.assume(false);
-        h.call_live(true, at(t0, 0));
-        h.sent(true);
-        assert!(
-            !h.report(true, at(t0, 40_000)),
-            "hook = 1 inside a Mute report only catches up with our light"
-        );
-        assert!(h.report(false, at(t0, 50_000)), "a real tap still hangs up");
-    }
-
-    #[test]
-    fn on_hook_flicker_right_after_answer_is_ignored() {
-        let t0 = Instant::now();
-        let mut h = HookTracker::new(false);
-        h.assume(false);
-        assert!(h.report(true, at(t0, 0)), "the answering press");
-        h.call_live(true, at(t0, 300));
-        h.sent(true);
-        assert!(!h.report(false, at(t0, 600)), "flicker within SETTLE");
-        assert!(
-            !h.report(true, at(t0, 800)),
-            "the headset returning to off-hook after the glitch is not a hang-up"
-        );
-        assert!(
-            h.report(false, at(t0, 6000)),
-            "a real press later still counts"
-        );
-    }
-
-    #[test]
-    fn hang_up_press_after_settle_counts() {
-        let t0 = Instant::now();
-        let mut h = HookTracker::new(false);
-        h.assume(true);
-        h.call_live(true, at(t0, 0));
-        h.sent(true);
-        assert!(h.report(false, at(t0, 5000)), "a press during the call");
-    }
-
-    #[test]
-    fn headset_that_ignores_lights_loses_at_most_one_tap() {
-        // A toggle-style headset that never follows the host's light: after a
-        // call the caller ended, its hook bit is still "off-hook".
-        let t0 = Instant::now();
-        let mut h = HookTracker::new(false);
-        h.assume(false);
-        assert!(h.report(true, at(t0, 0)), "answers");
-        h.sent(true);
-        h.sent(false); // the caller hung up; the headset kept hook = 1
-        assert!(
-            !h.report(false, at(t0, 60_000)),
-            "first tap of the next ring is lost"
-        );
-        assert!(h.report(true, at(t0, 61_000)), "the second one answers");
-    }
-
-    #[test]
-    fn momentary_hook_counts_the_press_not_the_release() {
-        let t0 = Instant::now();
-        let mut h = HookTracker::new(true);
-        h.assume(false);
-        assert!(h.report(true, at(t0, 0)), "press");
-        assert!(!h.report(false, at(t0, 2000)), "release, even 2 s later");
-        assert!(h.report(true, at(t0, 9000)), "the next press");
-    }
-
-    #[test]
-    fn gate_merges_close_presses() {
-        let t0 = Instant::now();
-        let mut g = PressGate::default();
-        assert!(g.allow(at(t0, 0)));
-        assert!(!g.allow(at(t0, 200)), "release / bounce / second route");
-        assert!(g.allow(at(t0, 900)));
-    }
-
-    #[test]
-    fn lights_follow_call_state() {
-        let ringing = CallState {
-            ringing: true,
-            active: false,
-        };
-        let live = CallState {
-            ringing: false,
-            active: true,
-        };
-        let idle = CallState::default();
-        assert_eq!(
-            lights_for(ringing, false),
-            Lights {
-                ring: true,
-                off_hook: false,
-                mute: false
-            }
-        );
-        assert_eq!(
-            lights_for(live, true),
-            Lights {
-                ring: false,
-                off_hook: true,
-                mute: true
-            }
-        );
-        assert_eq!(
-            lights_for(idle, true),
-            Lights::default(),
-            "mute never shows off a call"
-        );
-        // Never produced by the shell (live = CALL_ACTIVE && !ringing), but if
-        // both were ever set the live call wins: no Ring light on a live call.
-        assert_eq!(
-            lights_for(
-                CallState {
-                    ringing: true,
-                    active: true
-                },
-                false
-            ),
-            Lights {
-                ring: false,
-                off_hook: true,
-                mute: false
-            }
-        );
-    }
-
-    #[test]
-    fn drop_means_reject_only_while_ringing() {
-        assert_eq!(press_kind(Press::Drop, true), "reject");
-        assert_eq!(press_kind(Press::Drop, false), "call");
-        assert_eq!(press_kind(Press::Call, true), "call");
-        assert_eq!(press_kind(Press::Reject, false), "reject");
-    }
-
-    #[test]
-    fn press_script_quotes_and_falls_back() {
-        let s = press_script("call", Some("c-1\"x"));
-        assert!(s.contains(r#"k="call""#));
-        assert!(
-            s.contains(r#"id="c-1\"x""#),
-            "contact id is JSON-escaped: {s}"
-        );
-        assert!(s.contains("__VISTA_HEADSET_BUTTON(k,id)"));
-        assert!(s.contains("__VISTA_ANSWER_CALL(id)"));
-        assert!(s.contains("__VISTA_IGNORE_CALL(id)"));
-        let idle = press_script("call", None);
-        assert!(idle.contains("id=null"));
     }
 }

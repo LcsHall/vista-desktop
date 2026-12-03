@@ -45,6 +45,14 @@ jobs:
         # --locked: exactly the committed Cargo.lock.
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml --test phone_recovery_logic
 
+      - name: Unit tests (headset buttons and lights)
+        # The pure headset rules in src-tauri/src/headset/logic.rs: the hook
+        # tracker, the press gate, the lights, Line Busy Tone pairing (Yealink
+        # MP45: lifting the handset on a ring answers it) and the button replay
+        # of the MP45's real reports. Same set-up as above: a test binary of
+        # its own (src-tauri/tests/headset_logic.rs) that links nothing of Tauri.
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --test headset_logic
+
       - name: npm install
         run: npm install
 
