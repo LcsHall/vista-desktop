@@ -92,10 +92,13 @@ pub fn start(app: &AppHandle) {
 }
 
 /// Whether the Windows Bluetooth (CallControl) experiment runs. The owner
-/// asked for it in the test build (2026-11-20); keep or drop it for the
-/// release by what his test shows.
+/// asked for it in the test build (2026-11-20). OFF since 0.3.6 (owner
+/// 2026-12-03: "turn off the bluetooth experiment"): it was never tried on a
+/// front-desk computer, and it reads a Bluetooth hang-up as declining a ringing
+/// call. The code stays for a later desk test; USB phones and adapters (HID)
+/// are unaffected.
 #[cfg(windows)]
-const CALL_CONTROL_EXPERIMENT: bool = true;
+const CALL_CONTROL_EXPERIMENT: bool = false;
 
 /// VISTA's call state changed (or may have): bring the headsets' lights and
 /// the Bluetooth call indication in step. Cheap when nothing changed — the
