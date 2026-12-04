@@ -25,14 +25,15 @@ pub enum Press {
     /// Telephony Drop (0x26): "disconnects the active call". Rejects while
     /// ringing, otherwise behaves like the call button.
     Drop,
-    /// A cradle handset (a non-momentary Hook Switch, e.g. Yealink's MP45)
-    /// went back down on a call: VISTA's live call, or a ring this handset
+    /// A desk phone's handset (`HookKind::Cradle`, e.g. Yealink's MP45) went
+    /// back down on a call: VISTA's live call, or a ring this handset
     /// answered that hasn't connected yet. Always hangs up, even right after
     /// answering (owner 2026-12-03: "Always hang up"): no settle, and the
     /// press gate never merges it into the answer before it. The page gets
     /// kind 'hangup' (an older page without it gets 'call'). A handset put
     /// down with no call of ours is no press at all, so it never declines a
-    /// ring.
+    /// ring. Headsets never make one, whatever their Hook Switch: their taps
+    /// stay call presses with the double-tap guards (owner 2026-12-03).
     Hangup,
 }
 
@@ -72,17 +73,72 @@ pub fn lights_for(state: CallState, mute: bool) -> Lights {
 /// bounce, or the same press seen by two routes. A cradle's Hangup is the
 /// exception (see PressGate).
 pub const MIN_GAP: Duration = Duration::from_millis(700);
-// Until 0.3.6 a SETTLE (1.2 s) after VISTA's call went live swallowed an
-// on-hook report as a glitch (the tSIP softphone project saw one on Jabra Link
-// adapters). It also swallowed a cradle handset put down right after
-// answering, which left the call running with the handset on the cradle. The
-// owner's rule since 2026-12-03 is "Always hang up", so it is gone; a
-// momentary hook (Poly) never used it.
+/// Right after a call of ours goes live, a headset may briefly report on-hook
+/// (the tSIP softphone project saw it on Jabra Link adapters). Not a hang-up.
+/// Applies to a headset's toggle Hook Switch (`HookKind::Toggle`) only, as it
+/// has since 0.3.6. Never to a desk phone's cradle: it also swallowed a
+/// handset put down right after answering, which left the call running with
+/// the handset on the cradle (owner 2026-12-03: "Always hang up").
+pub const SETTLE: Duration = Duration::from_millis(1200);
 /// The page's call signals come in bursts: a ring starts as "call active" a
 /// moment before "ringing", and a missed ring ends the same way round. The
 /// headset hears the state once it has held still this long.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const STATE_SETTLE: Duration = Duration::from_millis(250);
+
+/// What a device's Hook Switch is, which decides how its changes read. Set
+/// once, when the device is found (`classify_hook`), and logged with it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HookKind {
+    /// A relative Hook Switch: a press and a release (Poly's call button, as
+    /// far as is known; the BT700 hasn't been tried on a desk yet). The press
+    /// is a call press; the release is nothing.
+    Momentary,
+    /// A headset's absolute Hook Switch (Teams-style: Jabra and the like). Its
+    /// state follows the Off-Hook light the host sets and flips when the
+    /// person taps. A tap is a call press, with the 0.3.6 guards: SETTLE, the
+    /// press gate's MIN_GAP and the page's double-tap guard (owner
+    /// 2026-12-03: headset buttons keep it).
+    #[default]
+    Toggle,
+    /// A desk phone's handset on a cradle (Yealink's MP45): an absolute Hook
+    /// Switch on a device with a phone keypad, or a phone known by USB id.
+    /// Putting the handset down on a call of ours is `Press::Hangup`, at once
+    /// (owner 2026-12-03: "Always hang up").
+    Cradle,
+}
+
+/// Desk phones known by USB id (vendor, product), in case a descriptor ever
+/// hides the keypad: Yealink MP45 (hands-on 2026-12-03).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const KNOWN_CRADLE_PHONES: &[(u16, u16)] = &[(0x6993, 0xB088)];
+
+/// A device's Hook Switch kind, from its report descriptor. A relative Hook
+/// Switch is a momentary button. An absolute one is a desk phone's cradle
+/// only when the device also has a phone keypad (`has_phone_keypad`) or is a
+/// phone known by USB id; the MP45's collection calls itself a Headset (0x05)
+/// like any headset's, so the collection can't tell them apart. Every other
+/// absolute Hook Switch is a headset's toggle, never a cradle: a headset
+/// double-tapped on a ring must not hang up the call it just answered.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn classify_hook(absolute: bool, keypad: bool, vendor: u16, product: u16) -> HookKind {
+    if !absolute {
+        HookKind::Momentary
+    } else if keypad || KNOWN_CRADLE_PHONES.contains(&(vendor, product)) {
+        HookKind::Cradle
+    } else {
+        HookKind::Toggle
+    }
+}
+
+/// True when the device's input reports carry every Phone Key 0 to 9
+/// (`covers`: whether some input button control covers a telephony usage).
+/// The MP45 reports its digits so (headset.log 2026-12-03: 0b:b0 to 0b:b8);
+/// a headset has no dial pad.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn has_phone_keypad(mut covers: impl FnMut(u16) -> bool) -> bool {
+    (TEL_PHONE_KEY_0..=TEL_PHONE_KEY_9).all(|u| covers(u))
+}
 
 /// Turns one device's Hook Switch reports into presses.
 ///
@@ -93,25 +149,36 @@ pub const STATE_SETTLE: Duration = Duration::from_millis(250);
 /// Mute) is not. The worst case is a lost tap, never a call hung up by
 /// another button. A momentary (relative) Hook Switch counts its press only,
 /// not its release. What a press does is decided by VISTA's call state, never
-/// by the bit's value, with one exception: a cradle (a non-momentary Hook
-/// Switch, e.g. Yealink's MP45) going on-hook while a call is ours is
-/// `Press::Hangup`, at once (owner 2026-12-03: "Always hang up").
+/// by the bit's value, with one exception: a desk phone's cradle
+/// (`HookKind::Cradle`, e.g. Yealink's MP45) going on-hook while a call is
+/// ours is `Press::Hangup`, at once (owner 2026-12-03: "Always hang up").
 #[derive(Debug, Default)]
 pub struct HookTracker {
     last: Option<bool>,
     light: bool,
     /// Set while a call is ours at this desk: VISTA's call is live, or this
-    /// handset just answered a ring (`Buttons::report`, before VISTA's state
+    /// device just answered a ring (`Buttons::report`, before VISTA's state
     /// turns live). Cleared when VISTA's state moves on without a live call.
     live_since: Option<Instant>,
-    momentary: bool,
+    kind: HookKind,
 }
 
 impl HookTracker {
-    /// `momentary`: the Hook Switch is a relative control (press, release).
+    /// `momentary`: the Hook Switch is a relative control (press, release);
+    /// otherwise a headset's absolute one (`HookKind::Toggle`). A desk
+    /// phone's cradle is `HookTracker::of_kind(HookKind::Cradle)`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(momentary: bool) -> Self {
+        Self::of_kind(if momentary {
+            HookKind::Momentary
+        } else {
+            HookKind::Toggle
+        })
+    }
+
+    pub fn of_kind(kind: HookKind) -> Self {
         HookTracker {
-            momentary,
+            kind,
             ..Default::default()
         }
     }
@@ -127,14 +194,14 @@ impl HookTracker {
         self.light = off_hook;
     }
 
-    /// A call is ours (`true`: VISTA's call went live, or this handset
+    /// A call is ours (`true`: VISTA's call went live, or this device
     /// answered a ring) or no longer (`false`).
     pub fn call_live(&mut self, live: bool, now: Instant) {
         self.live_since = if live { Some(now) } else { None };
     }
 
     /// A report carrying the Hook Switch bit arrived: the press it is, if any.
-    pub fn report_press(&mut self, off_hook: bool) -> Option<Press> {
+    pub fn report_press(&mut self, off_hook: bool, now: Instant) -> Option<Press> {
         let Some(prev) = self.last else {
             self.last = Some(off_hook);
             return None;
@@ -142,36 +209,65 @@ impl HookTracker {
         if prev == off_hook {
             return None; // unchanged: the report was about another control
         }
-        self.last = Some(off_hook);
-        if self.momentary {
-            // The press, not the release. A second tap right after answering
-            // stays a call press: the page's double-tap guard decides it
-            // (owner 2026-12-03: headset buttons keep that guard).
-            return if off_hook { Some(Press::Call) } else { None };
+        match self.kind {
+            HookKind::Momentary => {
+                // The press, not the release. A second tap right after
+                // answering stays a call press: the page's double-tap guard
+                // decides it (owner 2026-12-03: headset buttons keep it).
+                self.last = Some(off_hook);
+                if off_hook {
+                    Some(Press::Call)
+                } else {
+                    None
+                }
+            }
+            HookKind::Toggle => {
+                // A headset's toggle: exactly as 0.3.6.
+                if off_hook == self.light {
+                    // The headset caught up with the light we set: nobody
+                    // pressed.
+                    self.last = Some(off_hook);
+                    return None;
+                }
+                if let Some(at) = self.live_since {
+                    if !off_hook && now.saturating_duration_since(at) < SETTLE {
+                        // A glitch right after the call went live (or a
+                        // second tap of the answer): keep the state we had,
+                        // so the headset returning to off-hook isn't a press.
+                        return None;
+                    }
+                }
+                self.last = Some(off_hook);
+                Some(Press::Call)
+            }
+            HookKind::Cradle => {
+                self.last = Some(off_hook);
+                if !off_hook && self.live_since.is_some() {
+                    // The handset put back down while the call is ours: hang
+                    // up now, however soon after answering (owner 2026-12-03).
+                    return Some(Press::Hangup);
+                }
+                if off_hook == self.light {
+                    // Lifted to take a call answered on screen: catching up
+                    // with the light, nobody pressed.
+                    return None;
+                }
+                if !off_hook {
+                    // Put down with no call of ours (a ring it didn't answer;
+                    // a light that didn't go out): nothing. It never declines
+                    // or answers.
+                    return None;
+                }
+                Some(Press::Call)
+            }
         }
-        if !off_hook && self.live_since.is_some() {
-            // A cradle handset put back down while the call is ours: hang up
-            // now, however soon after answering (owner 2026-12-03).
-            return Some(Press::Hangup);
-        }
-        if off_hook == self.light {
-            // The headset caught up with the light we set: nobody pressed.
-            return None;
-        }
-        if !off_hook {
-            // Put down with no call of ours (a ring it didn't answer; a light
-            // that didn't go out): nothing. It never declines or answers.
-            return None;
-        }
-        Some(Press::Call)
     }
 
     /// `report_press` as a yes or no: true when the report is a press of any
-    /// kind. `_now` only keeps the tests' timelines readable (no rule here
-    /// has needed the time since the settle went, 2026-12-03).
+    /// kind.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub fn report(&mut self, off_hook: bool, _now: Instant) -> bool {
-        self.report_press(off_hook).is_some()
+    pub fn report(&mut self, off_hook: bool, now: Instant) -> bool {
+        self.report_press(off_hook, now).is_some()
     }
 }
 
@@ -227,6 +323,10 @@ pub const TEL_FLASH: u16 = 0x21;
 pub const TEL_DROP: u16 = 0x26;
 pub const TEL_PHONE_MUTE: u16 = 0x2F;
 pub const TEL_LINE_BUSY_TONE: u16 = 0x97;
+/// Phone Key 0 and Phone Key 9 (0xB0 to 0xB9): a dial pad. Only read to tell
+/// a desk phone from a headset (`has_phone_keypad`); a digit is no press.
+pub const TEL_PHONE_KEY_0: u16 = 0xB0;
+pub const TEL_PHONE_KEY_9: u16 = 0xB9;
 
 /// How long a Line Busy Tone press is held back while a call rings, to see
 /// whether the handset goes off-hook with it. Shorter than MIN_GAP, so a
@@ -362,10 +462,21 @@ pub struct Buttons {
 }
 
 impl Buttons {
-    /// `momentary_hook`: the Hook Switch is a relative control.
+    /// `momentary_hook`: the Hook Switch is a relative control; otherwise a
+    /// headset's absolute one (`HookKind::Toggle`).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(momentary_hook: bool) -> Self {
+        Self::with_hook(if momentary_hook {
+            HookKind::Momentary
+        } else {
+            HookKind::Toggle
+        })
+    }
+
+    /// The buttons of a device whose Hook Switch is `kind` (`classify_hook`).
+    pub fn with_hook(kind: HookKind) -> Self {
         Buttons {
-            hook: HookTracker::new(momentary_hook),
+            hook: HookTracker::of_kind(kind),
             mute: false,
             mute_bit: false,
             busy_bit: false,
@@ -412,7 +523,7 @@ impl Buttons {
         }
         if carries.hook {
             let off_hook = has(TEL_HOOK_SWITCH);
-            if let Some(press) = self.hook.report_press(off_hook) {
+            if let Some(press) = self.hook.report_press(off_hook, now) {
                 if press == Press::Call && off_hook && self.busy.off_hook(now) {
                     out.hold = None;
                     out.busy_note = Some("line busy came with the handset lifted: answering");
@@ -624,22 +735,70 @@ mod tests {
     }
 
     #[test]
+    fn on_hook_flicker_right_after_answer_is_ignored() {
+        // A headset's toggle Hook Switch, as in 0.3.6 (unchanged in 0.3.7):
+        // a brief on-hook within SETTLE of the call going live is a glitch
+        // (Jabra Link adapters), not a hang-up.
+        let t0 = Instant::now();
+        let mut h = HookTracker::new(false);
+        h.assume(false);
+        assert!(h.report(true, at(t0, 0)), "the answering press");
+        h.call_live(true, at(t0, 300));
+        h.sent(true);
+        assert!(!h.report(false, at(t0, 600)), "flicker within SETTLE");
+        assert!(
+            !h.report(true, at(t0, 800)),
+            "the headset returning to off-hook after the glitch is not a hang-up"
+        );
+        assert!(
+            h.report(false, at(t0, 6000)),
+            "a real press later still counts"
+        );
+    }
+
+    #[test]
+    fn a_headset_toggle_never_makes_a_hangup() {
+        // Only a desk phone's cradle hangs up on its own. A headset's tap on a
+        // live call, past SETTLE, is a call press: the page decides it, with
+        // its double-tap guard (owner 2026-12-03: headset buttons keep it).
+        let t0 = Instant::now();
+        let mut h = HookTracker::of_kind(HookKind::Toggle);
+        h.assume(true);
+        h.call_live(true, at(t0, 0));
+        h.sent(true);
+        assert_eq!(h.report_press(false, at(t0, 100)), None, "inside SETTLE: a glitch");
+        assert_eq!(h.report_press(false, at(t0, 5000)), Some(Press::Call), "not Hangup");
+    }
+
+    #[test]
     fn cradle_on_hook_right_after_answer_hangs_up_at_once() {
         // Until 0.3.6 an on-hook within SETTLE (1.2 s) of the call going live
         // was swallowed as a glitch. Owner 2026-12-03: "Always hang up".
         let t0 = Instant::now();
-        let mut h = HookTracker::new(false);
+        let mut h = HookTracker::of_kind(HookKind::Cradle);
         h.assume(false);
-        assert_eq!(h.report_press(true), Some(Press::Call), "the answering press");
-        h.call_live(true, at(t0, 300));
-        h.sent(true);
-        assert_eq!(h.report_press(false), Some(Press::Hangup), "300 ms later: hang up");
         assert_eq!(
-            h.report_press(true),
+            h.report_press(true, at(t0, 0)),
+            Some(Press::Call),
+            "the answering press"
+        );
+        h.call_live(true, at(t0, 0));
+        h.sent(true);
+        assert_eq!(
+            h.report_press(false, at(t0, 300)),
+            Some(Press::Hangup),
+            "300 ms later: hang up"
+        );
+        assert_eq!(
+            h.report_press(true, at(t0, 400)),
             None,
             "lifting it again while the light is still on is not a press"
         );
-        assert_eq!(h.report_press(false), Some(Press::Hangup), "down again: hang up again");
+        assert_eq!(
+            h.report_press(false, at(t0, 500)),
+            Some(Press::Hangup),
+            "down again: hang up again"
+        );
     }
 
     #[test]
@@ -647,14 +806,18 @@ mod tests {
         // A ring this handset didn't answer, or a light that didn't go out:
         // the handset going down never declines (or answers) anything.
         let t0 = Instant::now();
-        let mut h = HookTracker::new(false);
+        let mut h = HookTracker::of_kind(HookKind::Cradle);
         h.assume(true); // handset left off the cradle
         h.sent(true); // a light still on, with no call of ours
-        assert_eq!(h.report_press(false), None);
+        assert_eq!(h.report_press(false, at(t0, 0)), None);
         assert!(!h.report(true, at(t0, 10)), "back to the light: catching up");
-        let mut idle = HookTracker::new(false);
+        let mut idle = HookTracker::of_kind(HookKind::Cradle);
         idle.assume(true);
-        assert_eq!(idle.report_press(false), None, "down while idle: catching up");
+        assert_eq!(
+            idle.report_press(false, at(t0, 0)),
+            None,
+            "down while idle: catching up"
+        );
     }
 
     #[test]
@@ -667,9 +830,9 @@ mod tests {
         h.assume(false);
         h.call_live(true, at(t0, 0));
         h.sent(true);
-        assert_eq!(h.report_press(true), Some(Press::Call));
-        assert_eq!(h.report_press(false), None, "the release");
-        assert_eq!(h.report_press(true), Some(Press::Call));
+        assert_eq!(h.report_press(true, at(t0, 100)), Some(Press::Call));
+        assert_eq!(h.report_press(false, at(t0, 200)), None, "the release");
+        assert_eq!(h.report_press(true, at(t0, 300)), Some(Press::Call));
     }
 
     #[test]
@@ -680,6 +843,40 @@ mod tests {
         h.call_live(true, at(t0, 0));
         h.sent(true);
         assert!(h.report(false, at(t0, 5000)), "a press during the call");
+    }
+
+    #[test]
+    fn only_an_absolute_hook_on_a_phone_is_a_cradle() {
+        let mp45 = (0x6993u16, 0xB088u16);
+        let other_yealink = (0x6993u16, 0x0001u16); // a Yealink headset, say
+        let jabra = (0x0B0Eu16, 0x0001u16);
+        // A relative Hook Switch is a button, whatever else the device has.
+        assert_eq!(classify_hook(false, true, mp45.0, mp45.1), HookKind::Momentary);
+        assert_eq!(classify_hook(false, false, jabra.0, jabra.1), HookKind::Momentary);
+        // An absolute one is a headset's toggle unless the device is a phone.
+        assert_eq!(classify_hook(true, false, jabra.0, jabra.1), HookKind::Toggle);
+        assert_eq!(
+            classify_hook(true, false, other_yealink.0, other_yealink.1),
+            HookKind::Toggle,
+            "the vendor alone doesn't make a phone"
+        );
+        assert_eq!(classify_hook(true, true, jabra.0, jabra.1), HookKind::Cradle, "a dial pad");
+        assert_eq!(
+            classify_hook(true, false, mp45.0, mp45.1),
+            HookKind::Cradle,
+            "the MP45 by its USB id"
+        );
+        assert_eq!(HookKind::default(), HookKind::Toggle, "0.3.6's reading");
+    }
+
+    #[test]
+    fn a_dial_pad_is_every_phone_key_0_to_9() {
+        let range = |lo: u16, hi: u16| move |u: u16| (lo..=hi).contains(&u);
+        assert!(has_phone_keypad(range(0xB0, 0xB9)), "0 to 9");
+        assert!(has_phone_keypad(range(0xB0, 0xBF)), "0 to 9, star, pound, A to D");
+        assert!(!has_phone_keypad(range(0xB0, 0xB5)), "a few keys are not a dial pad");
+        assert!(!has_phone_keypad(range(0x20, 0x2F)), "a headset's controls");
+        assert!(!has_phone_keypad(|_| false));
     }
 
     #[test]
@@ -880,9 +1077,11 @@ mod tests {
         }
     }
 
-    /// A freshly found MP45 while VISTA is idle (scan: assume on-hook).
+    /// A freshly found MP45 while VISTA is idle (scan: assume on-hook). Its
+    /// absolute Hook Switch sits on a phone with a dial pad: a cradle.
     fn mp45_buttons() -> Buttons {
-        let mut b = Buttons::new(false);
+        assert_eq!(classify_hook(true, true, 0x6993, 0xB088), HookKind::Cradle);
+        let mut b = Buttons::with_hook(HookKind::Cradle);
         b.hook.assume(false);
         b
     }
@@ -1047,6 +1246,71 @@ mod tests {
         assert!(gate.allow_press(Press::Call, at(t0, 1100)));
     }
 
+    /// A Teams-style headset's toggle Hook Switch: absolute, on a device with
+    /// no dial pad (scan: assume on-hook while VISTA is idle).
+    fn toggle_headset() -> (Buttons, Carries) {
+        assert_eq!(classify_hook(true, false, 0x0B0E, 0x0001), HookKind::Toggle);
+        let mut b = Buttons::with_hook(HookKind::Toggle);
+        b.hook.assume(false);
+        let carries = Carries {
+            hook: true,
+            ..Default::default()
+        };
+        (b, carries)
+    }
+
+    #[test]
+    fn a_toggle_headset_double_tapped_on_a_ring_answers_once() {
+        // The 0.3.7 review's case: a headset with an absolute Hook Switch is
+        // tapped twice on a ring. Tap 1 (0 → 1) answers; tap 2 at 400 ms
+        // (1 → 0) must not hang up the call it just answered. A headset is
+        // no cradle: SETTLE swallows it, as in 0.3.6, whether or not the
+        // headset has heard VISTA's state turn live yet.
+        for seen in [RING, LIVE] {
+            let t0 = Instant::now();
+            let (mut b, carries) = toggle_headset();
+            let mut gate = PressGate::new();
+            let mut sent = Vec::new();
+            let answer = b.report(carries, &[HOOK], RING, at(t0, 0));
+            assert!(answer.answering);
+            for p in answer.presses {
+                if gate.allow_press(p, at(t0, 0)) {
+                    sent.push(p);
+                }
+            }
+            b.hook.sent(true); // the answering lights, written at once
+            if seen.active {
+                b.hook.call_live(true, at(t0, 254));
+                b.new_state();
+            }
+            let second = b.report(carries, &[], seen, at(t0, 400));
+            assert_eq!(second, Outcome::default(), "{seen:?}");
+            assert_eq!(sent, vec![Press::Call], "{seen:?}: the answer only");
+        }
+    }
+
+    #[test]
+    fn a_toggle_headset_tap_soon_after_an_on_screen_answer_is_never_a_hangup() {
+        // Answered on screen; the headset follows the Off-Hook light (1); the
+        // receptionist taps "to take it on the headset" about 1 s later
+        // (1 → 0). As in 0.3.6: inside SETTLE it is nothing; later it is a
+        // call press, which the page's double-tap guard judges. Never a Hangup.
+        let t0 = Instant::now();
+        let (mut b, carries) = toggle_headset();
+        // VISTA's state turned live (headset.rs apply), lights written.
+        b.hook.call_live(true, at(t0, 0));
+        b.new_state();
+        b.hook.sent(true);
+        let follow = b.report(carries, &[HOOK], LIVE, at(t0, 50));
+        assert_eq!(follow, Outcome::default(), "catching up with the light");
+        let tap = b.report(carries, &[], LIVE, at(t0, 1000));
+        assert_eq!(tap, Outcome::default(), "inside SETTLE: nothing");
+        let back = b.report(carries, &[HOOK], LIVE, at(t0, 1100));
+        assert_eq!(back, Outcome::default());
+        let later = b.report(carries, &[], LIVE, at(t0, 2000));
+        assert_eq!(later.presses, vec![Press::Call], "a call press for the page");
+    }
+
     #[test]
     fn a_fast_phone_sending_line_busy_and_off_hook_together_still_answers() {
         let t0 = Instant::now();
@@ -1137,7 +1401,7 @@ mod tests {
         // and Line Busy Tone comes; then the handset goes down. Going down is
         // no press and no lift, so the held press still rejects.
         let t0 = Instant::now();
-        let mut b = Buttons::new(false);
+        let mut b = Buttons::with_hook(HookKind::Cradle);
         b.hook.assume(true);
         let at0 = b
             .report(mp45(), &[HOOK, LINE_BUSY], RING, at(t0, 0))

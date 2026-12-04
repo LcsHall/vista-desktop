@@ -36,7 +36,10 @@
 //     including mute and unmute clicked on screen (set_call_muted).
 //   * Hang-up. A cradle handset put back down on a call always hangs up, even
 //     right after answering (owner: "Always hang up"): Press::Hangup, kind
-//     'hangup' for the page, past the press gate.
+//     'hangup' for the page, past the press gate. Only a desk phone's Hook
+//     Switch is a cradle (absolute, on a device with a dial pad, or the MP45
+//     by USB id: logic::classify_hook). A headset's absolute (toggle) Hook
+//     Switch keeps the 0.3.6 rules, double-tap guards included.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
@@ -205,9 +208,9 @@ fn mute_to_page(app: &AppHandle, on: bool, source: &str) {
 #[cfg(windows)]
 mod hid {
     use super::{
-        fire, lights_for, log, mute_at_start, mute_to_page, Buttons, CallState, Carries, Lights,
-        Press, BUSY_PAIR, TEL_DROP, TEL_FLASH, TEL_HOOK_SWITCH, TEL_LINE_BUSY_TONE,
-        TEL_PHONE_MUTE,
+        classify_hook, fire, has_phone_keypad, lights_for, log, mute_at_start, mute_to_page,
+        Buttons, CallState, Carries, HookKind, Lights, Press, BUSY_PAIR, TEL_DROP, TEL_FLASH,
+        TEL_HOOK_SWITCH, TEL_LINE_BUSY_TONE, TEL_PHONE_MUTE,
     };
     use std::collections::{HashMap, HashSet};
     use std::sync::mpsc::{self, RecvTimeoutError};
@@ -324,6 +327,8 @@ mod hid {
         pre: Preparsed,
         caps: HIDP_CAPS,
         hook: Option<InputAt>,
+        /// How its Hook Switch reads (logic::classify_hook), for the log.
+        hook_kind: HookKind,
         mute: Option<InputAt>,
         busy: Option<InputAt>,
         drop: Option<InputAt>,
@@ -816,6 +821,17 @@ mod hid {
         }
         outs.retain(|o| o.ring || o.off_hook || o.mute);
         let hook = find(PAGE_TELEPHONY, TEL_HOOK_SWITCH);
+        // A desk phone (a dial pad, or the MP45 by USB id) puts its handset
+        // on a cradle; a headset's absolute Hook Switch is a toggle. No hook
+        // at all: the kind is never used.
+        let keypad = has_phone_keypad(|u| {
+            inputs
+                .iter()
+                .any(|c| c.UsagePage == PAGE_TELEPHONY && covers(c, u))
+        });
+        let hook_kind = hook.map_or(HookKind::default(), |h| {
+            classify_hook(h.absolute, keypad, attrs.VendorID, attrs.ProductID)
+        });
         Inspect::Found(Box::new(Device {
             path: key.to_string(),
             name,
@@ -824,6 +840,7 @@ mod hid {
             write,
             caps,
             hook,
+            hook_kind,
             mute: find(PAGE_TELEPHONY, TEL_PHONE_MUTE),
             busy: find(PAGE_TELEPHONY, TEL_LINE_BUSY_TONE),
             drop: find(PAGE_TELEPHONY, TEL_DROP),
@@ -831,7 +848,7 @@ mod hid {
             outputs: outs,
             pre,
             st: Mutex::new(DevState {
-                buttons: Buttons::new(hook.is_some_and(|h| !h.absolute)),
+                buttons: Buttons::with_hook(hook_kind),
                 lights: None,
                 state: CallState::default(),
                 logged: HashMap::new(),
@@ -888,13 +905,22 @@ mod hid {
                 )
             })
             .collect();
+        // Which hook rule this desk gets (0.3.7): only a cradle hangs up on
+        // its own when the handset goes down.
+        let rule = match (dev.hook, dev.hook_kind) {
+            (None, _) => "",
+            (Some(_), HookKind::Cradle) => " = desk phone cradle (handset down hangs up)",
+            (Some(_), HookKind::Toggle) => " = headset toggle",
+            (Some(_), HookKind::Momentary) => " = headset button",
+        };
         format!(
-            "found {} (telephony usage {:#04x}; input {} B, output {} B): hook switch {}, phone mute {}, line busy {}, drop {}, flash {}; lights [{}]{}",
+            "found {} (telephony usage {:#04x}; input {} B, output {} B): hook switch {}{}, phone mute {}, line busy {}, drop {}, flash {}; lights [{}]{}",
             dev.name,
             dev.caps.Usage,
             dev.caps.InputReportByteLength,
             dev.caps.OutputReportByteLength,
             at(dev.hook),
+            rule,
             at(dev.mute),
             at(dev.busy),
             at(dev.drop),
