@@ -2972,6 +2972,7 @@ mod tests {
             "https://vista-desktop.invalid/__phone_state__/available",
             "https://vista-desktop.invalid/__call_ringing__/x",
             "https://vista-desktop.invalid/__call_ring_over__/x",
+            "https://vista-desktop.invalid/__call_muted__/1",
             "https://vista-desktop.invalid/__restart_app__/t",
         ] {
             assert!(is_sentinel(s), "{s}");

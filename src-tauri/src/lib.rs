@@ -751,6 +751,12 @@ const PHONE_STATE_SENTINEL: &str = "https://vista-desktop.invalid/__phone_state_
 // URL-encoded contact id): the incoming-call pop-up (owner 2026-11-18).
 const CALL_RINGING_SENTINEL: &str = "https://vista-desktop.invalid/__call_ringing__/";
 const CALL_RING_OVER_SENTINEL: &str = "https://vista-desktop.invalid/__call_ring_over__/";
+// Fired by the Phone tab whenever Amazon's mute changes (agent.onMuteToggle),
+// and again right after a call goes live, followed by 1 (muted) or 0 (v0.3.7).
+// The headset's Mute light follows it, mute and unmute clicked on screen
+// included (headset::set_call_muted). Older pages never send it: the light
+// then follows the headset's own button only, as in 0.3.6.
+const CALL_MUTED_SENTINEL: &str = "https://vista-desktop.invalid/__call_muted__/";
 // The Phone or Platform page's LAST resort (v0.3.1): restart the whole app.
 // David's Phone tab (2026-11-19) stuck on "Initializing…" for hours because
 // the jam lived in this process's WebView2 engine, which rebuilding the tab
@@ -789,6 +795,7 @@ const _: () = {
     assert!(has_prefix(PHONE_STATE_SENTINEL, p));
     assert!(has_prefix(CALL_RINGING_SENTINEL, p));
     assert!(has_prefix(CALL_RING_OVER_SENTINEL, p));
+    assert!(has_prefix(CALL_MUTED_SENTINEL, p));
     assert!(has_prefix(RESTART_APP_SENTINEL, p));
 };
 
@@ -829,6 +836,9 @@ const VOICE_BRIDGE_SCRIPT: &str = r#"(function () {
   };
   window.__VISTA_CALL_RING_OVER = function (contactId) {
     window.open('https://vista-desktop.invalid/__call_ring_over__/' + encodeURIComponent(contactId));
+  };
+  window.__VISTA_CALL_MUTED = function (muted) {
+    window.open('https://vista-desktop.invalid/__call_muted__/' + (muted ? '1' : '0'));
   };
 })();"#;
 
@@ -1607,6 +1617,13 @@ fn decide_new_window(app: &AppHandle, from: &str, url: Url) -> NewWindowResponse
     // beforeunload note) — consume them here, open nothing.
     if let Some(flag) = url.as_str().strip_prefix(CALL_SENTINEL) {
         set_call_active(app, flag.starts_with('1'));
+        return NewWindowResponse::Deny;
+    }
+    if let Some(flag) = url.as_str().strip_prefix(CALL_MUTED_SENTINEL) {
+        // Amazon's mute (v0.3.7): the headsets' Mute light follows it. Only a
+        // value is stored and a message queued here; the HID writes run on
+        // the headset control thread.
+        headset::set_call_muted(flag.starts_with('1'));
         return NewWindowResponse::Deny;
     }
     if url.as_str().starts_with(AGENT_READY_SENTINEL) {
@@ -2710,9 +2727,45 @@ fn on_headset_press(app: &AppHandle, press: headset::Press) {
         hide_popup(app);
         bring_phone_tab_front(app, &label);
     }
+    if kind == "hangup" {
+        // A cradle handset put down on the call (v0.3.7): the page hangs up
+        // even right after answering; a page without 'hangup' in its hook's
+        // kinds gets 'call' (press_script). Nothing comes to the front.
+        headset::log(format!(
+            "press: hang up to the Phone tab{}",
+            if ringing_id.is_some() { " (a call still rings here)" } else { "" }
+        ));
+    }
     if let Some(wv) = app.get_webview(&label) {
         let script = headset::press_script(kind, ringing_id.as_deref());
         let _ = wv.eval(&script);
+    }
+}
+
+/// The headset's mute control changed the call's mute during a live call
+/// (v0.3.7; the Yealink MP45 mutes nothing itself), on the main thread. Every
+/// Phone tab is asked, the same way a press is given to the page
+/// (headset::mute_script): a page with a live call mutes or unmutes Amazon,
+/// any other does nothing, and a page from before 0.3.7 has no hook (the
+/// headset's light alone, as before).
+fn on_headset_mute(app: &AppHandle, on: bool) {
+    if EXITING.load(Ordering::SeqCst) {
+        return;
+    }
+    let labels = {
+        let s = app.state::<Mutex<TabState>>();
+        let s = s.lock().unwrap();
+        s.voice.clone()
+    };
+    if labels.is_empty() {
+        headset::log("mute: no Phone tab open, nothing to do");
+        return;
+    }
+    let script = headset::mute_script(on);
+    for label in labels {
+        if let Some(wv) = app.get_webview(&label) {
+            let _ = wv.eval(&script);
+        }
     }
 }
 

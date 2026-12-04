@@ -25,6 +25,15 @@ pub enum Press {
     /// Telephony Drop (0x26): "disconnects the active call". Rejects while
     /// ringing, otherwise behaves like the call button.
     Drop,
+    /// A cradle handset (a non-momentary Hook Switch, e.g. Yealink's MP45)
+    /// went back down on a call: VISTA's live call, or a ring this handset
+    /// answered that hasn't connected yet. Always hangs up, even right after
+    /// answering (owner 2026-12-03: "Always hang up"): no settle, and the
+    /// press gate never merges it into the answer before it. The page gets
+    /// kind 'hangup' (an older page without it gets 'call'). A handset put
+    /// down with no call of ours is no press at all, so it never declines a
+    /// ring.
+    Hangup,
 }
 
 /// VISTA's call state at this desk, as the shell knows it.
@@ -44,9 +53,13 @@ pub struct Lights {
     pub mute: bool,
 }
 
-/// The lights for a call state. `mute` is only the headset's own mute,
-/// echoed back so a headset that waits for the host keeps muting (owner
-/// 2026-11-20: mute stays on the headset; VISTA's screen doesn't mirror it).
+/// The lights for a call state. `mute` is the call's mute as this headset
+/// knows it: its own mute control, or Amazon's mute as the Phone page reports
+/// it (`Buttons::set_mute_from_call`). Echoed to the Mute light, because a
+/// Teams-style phone (Yealink's MP45, hands-on 2026-12-03) mutes nothing
+/// itself: it waits for the host to mute and to light the LED. Since 0.3.7
+/// the shell also asks the page to mute Amazon (`mute_script`); the 11-20
+/// design assumed the headset muted its own microphone, as Poly's do.
 pub fn lights_for(state: CallState, mute: bool) -> Lights {
     Lights {
         ring: state.ringing && !state.active,
@@ -56,11 +69,15 @@ pub fn lights_for(state: CallState, mute: bool) -> Lights {
 }
 
 /// Two presses closer than this are one press: a button's release, a
-/// bounce, or the same press seen by two routes.
+/// bounce, or the same press seen by two routes. A cradle's Hangup is the
+/// exception (see PressGate).
 pub const MIN_GAP: Duration = Duration::from_millis(700);
-/// Right after VISTA's call goes live, a headset may briefly report on-hook
-/// (the tSIP softphone project saw it on Jabra Link adapters). Not a hang-up.
-pub const SETTLE: Duration = Duration::from_millis(1200);
+// Until 0.3.6 a SETTLE (1.2 s) after VISTA's call went live swallowed an
+// on-hook report as a glitch (the tSIP softphone project saw one on Jabra Link
+// adapters). It also swallowed a cradle handset put down right after
+// answering, which left the call running with the handset on the cradle. The
+// owner's rule since 2026-12-03 is "Always hang up", so it is gone; a
+// momentary hook (Poly) never used it.
 /// The page's call signals come in bursts: a ring starts as "call active" a
 /// moment before "ringing", and a missed ring ends the same way round. The
 /// headset hears the state once it has held still this long.
@@ -76,11 +93,16 @@ pub const STATE_SETTLE: Duration = Duration::from_millis(250);
 /// Mute) is not. The worst case is a lost tap, never a call hung up by
 /// another button. A momentary (relative) Hook Switch counts its press only,
 /// not its release. What a press does is decided by VISTA's call state, never
-/// by the bit's value.
+/// by the bit's value, with one exception: a cradle (a non-momentary Hook
+/// Switch, e.g. Yealink's MP45) going on-hook while a call is ours is
+/// `Press::Hangup`, at once (owner 2026-12-03: "Always hang up").
 #[derive(Debug, Default)]
 pub struct HookTracker {
     last: Option<bool>,
     light: bool,
+    /// Set while a call is ours at this desk: VISTA's call is live, or this
+    /// handset just answered a ring (`Buttons::report`, before VISTA's state
+    /// turns live). Cleared when VISTA's state moves on without a live call.
     live_since: Option<Instant>,
     momentary: bool,
 }
@@ -105,57 +127,94 @@ impl HookTracker {
         self.light = off_hook;
     }
 
-    /// VISTA's call went live (`true`) or is over (`false`).
+    /// A call is ours (`true`: VISTA's call went live, or this handset
+    /// answered a ring) or no longer (`false`).
     pub fn call_live(&mut self, live: bool, now: Instant) {
         self.live_since = if live { Some(now) } else { None };
     }
 
-    /// A report carrying the Hook Switch bit arrived. True when it is a press.
-    pub fn report(&mut self, off_hook: bool, now: Instant) -> bool {
+    /// A report carrying the Hook Switch bit arrived: the press it is, if any.
+    pub fn report_press(&mut self, off_hook: bool) -> Option<Press> {
         let Some(prev) = self.last else {
             self.last = Some(off_hook);
-            return false;
+            return None;
         };
         if prev == off_hook {
-            return false; // unchanged: the report was about another control
+            return None; // unchanged: the report was about another control
         }
+        self.last = Some(off_hook);
         if self.momentary {
-            self.last = Some(off_hook);
-            return off_hook; // the press, not the release
+            // The press, not the release. A second tap right after answering
+            // stays a call press: the page's double-tap guard decides it
+            // (owner 2026-12-03: headset buttons keep that guard).
+            return if off_hook { Some(Press::Call) } else { None };
+        }
+        if !off_hook && self.live_since.is_some() {
+            // A cradle handset put back down while the call is ours: hang up
+            // now, however soon after answering (owner 2026-12-03).
+            return Some(Press::Hangup);
         }
         if off_hook == self.light {
             // The headset caught up with the light we set: nobody pressed.
-            self.last = Some(off_hook);
-            return false;
+            return None;
         }
-        if let Some(at) = self.live_since {
-            if !off_hook && now.duration_since(at) < SETTLE {
-                // A glitch right after the call went live: keep the state we
-                // had, so the headset returning to off-hook isn't a press.
-                return false;
-            }
+        if !off_hook {
+            // Put down with no call of ours (a ring it didn't answer; a light
+            // that didn't go out): nothing. It never declines or answers.
+            return None;
         }
-        self.last = Some(off_hook);
-        true
+        Some(Press::Call)
+    }
+
+    /// `report_press` as a yes or no: true when the report is a press of any
+    /// kind. `_now` only keeps the tests' timelines readable (no rule here
+    /// has needed the time since the settle went, 2026-12-03).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn report(&mut self, off_hook: bool, _now: Instant) -> bool {
+        self.report_press(off_hook).is_some()
     }
 }
 
 /// One gate for every press from every route and device.
+///
+/// Presses closer than MIN_GAP are one press, with one exception: a cradle's
+/// `Press::Hangup` is never held back by an earlier press of another kind.
+/// Putting the handset back down 300 ms after lifting it to answer is a real
+/// hang-up (owner 2026-12-03: "Always hang up"), not the answer's echo. Two
+/// Hangups closer than MIN_GAP are still one; a Hangup also counts as the
+/// last press, so a bounce right after it is merged.
 #[derive(Debug, Default)]
 pub struct PressGate {
     last: Option<Instant>,
+    last_hangup: Option<Instant>,
 }
 
 impl PressGate {
     pub const fn new() -> Self {
-        PressGate { last: None }
+        PressGate {
+            last: None,
+            last_hangup: None,
+        }
     }
 
+    /// The gate for a call-button press (every kind but Hangup).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn allow(&mut self, now: Instant) -> bool {
-        if let Some(at) = self.last {
-            if now.duration_since(at) < MIN_GAP {
+        self.allow_press(Press::Call, now)
+    }
+
+    /// True when `press` goes on to the page.
+    pub fn allow_press(&mut self, press: Press, now: Instant) -> bool {
+        let recent = |t: Option<Instant>| {
+            t.is_some_and(|at| now.saturating_duration_since(at) < MIN_GAP)
+        };
+        if press == Press::Hangup {
+            if recent(self.last_hangup) {
                 return false;
             }
+            self.last_hangup = Some(now);
+        } else if recent(self.last) {
+            return false;
         }
         self.last = Some(now);
         true
@@ -173,6 +232,9 @@ pub const TEL_LINE_BUSY_TONE: u16 = 0x97;
 /// whether the handset goes off-hook with it. Shorter than MIN_GAP, so a
 /// held press that does go out is never merged into an earlier one.
 pub const BUSY_PAIR: Duration = Duration::from_millis(400);
+// Checked when it compiles: a held press that does go out can never land
+// inside MIN_GAP of the press it was held behind.
+const _: () = assert!(BUSY_PAIR.as_millis() < MIN_GAP.as_millis());
 
 /// What to do with a Line Busy Tone (0x97) press.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -263,8 +325,11 @@ pub struct Carries {
 /// What one input report means.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Outcome {
-    /// Presses for the page, in order: a reject or drop before a call, so
-    /// when one report carries both, passing the call on wins at the gate.
+    /// Presses for the page, in order. A Drop comes before a call press, so
+    /// when one report carries both while a call rings, passing the call on
+    /// wins at the gate (and the report doesn't answer). A Line Busy Tone
+    /// press is a Reject here only when no call rings; while one rings it is
+    /// held instead (`hold`). A cradle on-hook is a Hangup.
     pub presses: Vec<Press>,
     /// A Line Busy Tone press held back while the call rings: after
     /// BUSY_PAIR, `Buttons::busy_expired` says whether it goes out.
@@ -272,7 +337,9 @@ pub struct Outcome {
     /// The press answers the ringing call: set Off-Hook at once, as Teams
     /// does, so a headset waiting for that doesn't drop back on-hook.
     pub answering: bool,
-    /// The headset's own mute changed: echo it to its light.
+    /// The headset's own mute control changed the call's mute (only ever on
+    /// a live call): echo it to its light and ask the Phone page to mute or
+    /// unmute Amazon too (`mute_script`).
     pub mute_changed: bool,
     /// Flash pressed (Poly's 2-second Mute = hold): logged only.
     pub flash: bool,
@@ -284,7 +351,8 @@ pub struct Outcome {
 #[derive(Debug)]
 pub struct Buttons {
     pub hook: HookTracker,
-    /// The headset's own mute during the current call.
+    /// The call's mute as this headset knows it, during the current call:
+    /// its own mute control, or Amazon's mute as the Phone page reported it.
     pub mute: bool,
     mute_bit: bool,
     busy_bit: bool,
@@ -344,12 +412,12 @@ impl Buttons {
         }
         if carries.hook {
             let off_hook = has(TEL_HOOK_SWITCH);
-            if self.hook.report(off_hook, now) {
-                if off_hook && self.busy.off_hook(now) {
+            if let Some(press) = self.hook.report_press(off_hook) {
+                if press == Press::Call && off_hook && self.busy.off_hook(now) {
                     out.hold = None;
                     out.busy_note = Some("line busy came with the handset lifted: answering");
                 }
-                out.presses.push(Press::Call);
+                out.presses.push(press);
             }
         }
         if carries.flash {
@@ -365,24 +433,42 @@ impl Buttons {
             // ignored (every call starts unmuted).
             if state.active {
                 let before = self.mute;
-                if carries.mute_absolute {
-                    self.mute = bit; // an on/off control reports the state itself
-                } else if bit && !self.mute_bit {
-                    self.mute = !self.mute;
+                if bit != self.mute_bit {
+                    if carries.mute_absolute {
+                        // An on/off control: its new state, when it changes.
+                        // Only a change counts, so a later report about
+                        // another control can't undo a mute set from the
+                        // screen (set_mute_from_call).
+                        self.mute = bit;
+                    } else if bit {
+                        self.mute = !self.mute; // the press, not its release
+                    }
                 }
                 out.mute_changed = self.mute != before;
             }
             self.mute_bit = bit;
         }
-        if ringing
-            && out.presses.contains(&Press::Call)
-            && !out.presses.contains(&Press::Reject)
-            && !out.presses.contains(&Press::Drop)
-        {
+        // A Line Busy Tone press is never a Reject while a call rings (it is
+        // held instead), so only a Drop in the same report stops an answer.
+        if ringing && out.presses.contains(&Press::Call) && !out.presses.contains(&Press::Drop) {
             self.hook.call_live(true, now);
             out.answering = true;
         }
         out
+    }
+
+    /// Amazon's mute, as the Phone page reported it (window.__VISTA_CALL_MUTED):
+    /// SET, never toggled, and only while the call is live; between calls it
+    /// is ignored. True when it changed (the Mute light needs writing). The
+    /// page reports every mute, its own and the ones this headset asked for,
+    /// so a press comes back here as no change: no loop.
+    pub fn set_mute_from_call(&mut self, muted: bool, state: CallState) -> bool {
+        if !state.active {
+            return false;
+        }
+        let before = self.mute;
+        self.mute = muted;
+        before != muted
     }
 
     /// BUSY_PAIR after a held Line Busy Tone press (`Outcome::hold`): true
@@ -392,22 +478,36 @@ impl Buttons {
     }
 
     /// VISTA's call state changed: every ring and call starts unmuted, and
-    /// a held Line Busy Tone press is dropped.
+    /// a held Line Busy Tone press is dropped. (The shell then applies
+    /// `mute_at_start`: Amazon's own mute, once a page reports it.)
     pub fn new_state(&mut self) {
         self.mute = false;
         self.busy.clear();
     }
 }
 
-/// What a press means right now: "call" or "reject", the two kinds the page
-/// understands. A Drop rejects while ringing and otherwise acts as the call
-/// button.
+/// A headset's mute when VISTA's call state changes to `state`: unmuted,
+/// unless the call is live and the Phone page last reported Amazon muted
+/// (`page_mute`; None from a page that doesn't report it). Amazon's mute
+/// belongs to the agent, not to one call, so the page's last word holds
+/// across calls; the page also unmutes when a call ends and re-sends its
+/// mute right after a call goes live, so this only matters when that word
+/// arrives before the headset hears the new state (STATE_SETTLE).
+pub fn mute_at_start(state: CallState, page_mute: Option<bool>) -> bool {
+    state.active && page_mute.unwrap_or(false)
+}
+
+/// What a press means right now: "call", "reject" or "hangup", the kinds the
+/// page understands. A Drop rejects while ringing and otherwise acts as the
+/// call button; a cradle's Hangup is always "hangup" (`press_script` sends
+/// it as "call" to a page that doesn't list it).
 pub fn press_kind(press: Press, ringing: bool) -> &'static str {
     match press {
         Press::Call => "call",
         Press::Reject => "reject",
         Press::Drop if ringing => "reject",
         Press::Drop => "call",
+        Press::Hangup => "hangup",
     }
 }
 
@@ -415,17 +515,34 @@ pub fn press_kind(press: Press, ringing: bool) -> &'static str {
 /// hook decides when it exists (it knows transfers and holds). Pages from
 /// before the hook (the web part not deployed yet) still answer and pass on
 /// through the pop-up's live hooks; a hang-up needs the page's hook.
+///
+/// "hangup" (0.3.7) goes only to a page that lists it in the hook's `kinds`
+/// property (`__VISTA_HEADSET_BUTTON.kinds = ['call','reject','hangup']`); an
+/// older page gets "call", exactly what 0.3.6 sent. The pop-up hooks never
+/// see a "hangup": it can only end a call, never answer or pass one on.
 pub fn press_script(kind: &str, ringing_contact: Option<&str>) -> String {
     let k = serde_json::Value::String(kind.to_string()).to_string();
     let id = ringing_contact
         .map(|s| serde_json::Value::String(s.to_string()).to_string())
         .unwrap_or_else(|| "null".to_string());
     format!(
-        "try{{var w=window,k={k},id={id};\
-if(typeof w.__VISTA_HEADSET_BUTTON==='function'){{w.__VISTA_HEADSET_BUTTON(k,id)}}\
+        "try{{var w=window,k={k},id={id},f=w.__VISTA_HEADSET_BUTTON;\
+if(typeof f==='function'){{\
+if(k==='hangup'&&!(Array.isArray(f.kinds)&&f.kinds.indexOf('hangup')>=0)){{k='call'}}\
+w.__VISTA_HEADSET_BUTTON(k,id)}}\
 else if(id&&k==='call'&&typeof w.__VISTA_ANSWER_CALL==='function'){{w.__VISTA_ANSWER_CALL(id)}}\
 else if(id&&k==='reject'&&typeof w.__VISTA_IGNORE_CALL==='function'){{w.__VISTA_IGNORE_CALL(id)}}\
 }}catch(e){{}}"
+    )
+}
+
+/// The script the shell runs in the Phone tab(s) when the headset's mute
+/// control changes the call's mute (0.3.7): the page mutes or unmutes Amazon
+/// if this desk has a live call, and does nothing otherwise. A page without
+/// the hook leaves it at the headset's light, as 0.3.6 did.
+pub fn mute_script(on: bool) -> String {
+    format!(
+        "try{{var w=window;if(typeof w.__VISTA_HEADSET_MUTE==='function'){{w.__VISTA_HEADSET_MUTE({on})}}}}catch(e){{}}"
     )
 }
 
@@ -507,22 +624,52 @@ mod tests {
     }
 
     #[test]
-    fn on_hook_flicker_right_after_answer_is_ignored() {
+    fn cradle_on_hook_right_after_answer_hangs_up_at_once() {
+        // Until 0.3.6 an on-hook within SETTLE (1.2 s) of the call going live
+        // was swallowed as a glitch. Owner 2026-12-03: "Always hang up".
         let t0 = Instant::now();
         let mut h = HookTracker::new(false);
         h.assume(false);
-        assert!(h.report(true, at(t0, 0)), "the answering press");
+        assert_eq!(h.report_press(true), Some(Press::Call), "the answering press");
         h.call_live(true, at(t0, 300));
         h.sent(true);
-        assert!(!h.report(false, at(t0, 600)), "flicker within SETTLE");
-        assert!(
-            !h.report(true, at(t0, 800)),
-            "the headset returning to off-hook after the glitch is not a hang-up"
+        assert_eq!(h.report_press(false), Some(Press::Hangup), "300 ms later: hang up");
+        assert_eq!(
+            h.report_press(true),
+            None,
+            "lifting it again while the light is still on is not a press"
         );
-        assert!(
-            h.report(false, at(t0, 6000)),
-            "a real press later still counts"
-        );
+        assert_eq!(h.report_press(false), Some(Press::Hangup), "down again: hang up again");
+    }
+
+    #[test]
+    fn cradle_on_hook_with_no_call_of_ours_is_no_press() {
+        // A ring this handset didn't answer, or a light that didn't go out:
+        // the handset going down never declines (or answers) anything.
+        let t0 = Instant::now();
+        let mut h = HookTracker::new(false);
+        h.assume(true); // handset left off the cradle
+        h.sent(true); // a light still on, with no call of ours
+        assert_eq!(h.report_press(false), None);
+        assert!(!h.report(true, at(t0, 10)), "back to the light: catching up");
+        let mut idle = HookTracker::new(false);
+        idle.assume(true);
+        assert_eq!(idle.report_press(false), None, "down while idle: catching up");
+    }
+
+    #[test]
+    fn a_momentary_hook_never_makes_a_hangup() {
+        // Poly-style call button (relative Hook Switch): every press is a
+        // call press, whatever VISTA's state; the page's double-tap guard
+        // (JUST_ANSWERED_MS) still decides a tap right after answering.
+        let t0 = Instant::now();
+        let mut h = HookTracker::new(true);
+        h.assume(false);
+        h.call_live(true, at(t0, 0));
+        h.sent(true);
+        assert_eq!(h.report_press(true), Some(Press::Call));
+        assert_eq!(h.report_press(false), None, "the release");
+        assert_eq!(h.report_press(true), Some(Press::Call));
     }
 
     #[test]
@@ -569,6 +716,27 @@ mod tests {
         assert!(g.allow(at(t0, 0)));
         assert!(!g.allow(at(t0, 200)), "release / bounce / second route");
         assert!(g.allow(at(t0, 900)));
+    }
+
+    #[test]
+    fn gate_never_holds_a_hangup_back_behind_the_answer() {
+        let t0 = Instant::now();
+        let mut g = PressGate::new();
+        assert!(g.allow_press(Press::Call, at(t0, 2)), "the lift answers");
+        assert!(
+            g.allow_press(Press::Hangup, at(t0, 300)),
+            "handset back down 300 ms later: hang up (not merged)"
+        );
+        assert!(
+            !g.allow_press(Press::Hangup, at(t0, 350)),
+            "a second hang-up within MIN_GAP is the same one"
+        );
+        assert!(
+            !g.allow_press(Press::Call, at(t0, 400)),
+            "a bounce right after the hang-up is merged"
+        );
+        assert!(g.allow_press(Press::Hangup, at(t0, 300 + 700)), "MIN_GAP later: a new one");
+        assert!(g.allow_press(Press::Reject, at(t0, 1000 + 700)));
     }
 
     #[test]
@@ -627,6 +795,44 @@ mod tests {
         assert_eq!(press_kind(Press::Drop, false), "call");
         assert_eq!(press_kind(Press::Call, true), "call");
         assert_eq!(press_kind(Press::Reject, false), "reject");
+    }
+
+    #[test]
+    fn a_hangup_is_always_kind_hangup() {
+        assert_eq!(press_kind(Press::Hangup, false), "hangup");
+        assert_eq!(press_kind(Press::Hangup, true), "hangup");
+    }
+
+    #[test]
+    fn press_script_sends_hangup_only_to_a_page_that_lists_it() {
+        let s = press_script("hangup", None);
+        assert!(s.contains(r#"k="hangup""#), "{s}");
+        assert!(
+            s.contains(
+                "if(k==='hangup'&&!(Array.isArray(f.kinds)&&f.kinds.indexOf('hangup')>=0)){k='call'}"
+            ),
+            "an older page gets 'call': {s}"
+        );
+        assert!(s.contains("f=w.__VISTA_HEADSET_BUTTON;"));
+        assert!(s.contains("if(typeof f==='function'){"));
+        // The legacy pop-up hooks only ever take 'call' or 'reject', with a
+        // ringing contact: a 'hangup' can never reach them.
+        assert!(s.contains("else if(id&&k==='call'&&typeof w.__VISTA_ANSWER_CALL==='function')"));
+        assert!(s.contains("else if(id&&k==='reject'&&typeof w.__VISTA_IGNORE_CALL==='function')"));
+        let ringing = press_script("hangup", Some("c-2"));
+        assert!(ringing.contains(r#"id="c-2""#));
+    }
+
+    #[test]
+    fn mute_script_is_exactly_the_contract() {
+        assert_eq!(
+            mute_script(true),
+            "try{var w=window;if(typeof w.__VISTA_HEADSET_MUTE==='function'){w.__VISTA_HEADSET_MUTE(true)}}catch(e){}"
+        );
+        assert_eq!(
+            mute_script(false),
+            "try{var w=window;if(typeof w.__VISTA_HEADSET_MUTE==='function'){w.__VISTA_HEADSET_MUTE(false)}}catch(e){}"
+        );
     }
 
     #[test]
@@ -721,8 +927,124 @@ mod tests {
         }
         // Handset back down: the hang-up press.
         let down = b.report(mp45(), &[], LIVE, at(t0, 28280));
-        assert_eq!(down.presses, vec![Press::Call]);
+        assert_eq!(down.presses, vec![Press::Hangup]);
         assert!(!down.answering);
+    }
+
+    /// The 0.3.6 review's quick hang-up, replayed: lift on a ring, VISTA's
+    /// state live ~4 ms later, handset back down at `down_ms` while the
+    /// headset still sees `seen` (the shell applies a new state only after
+    /// STATE_SETTLE). Returns every press that reached the page.
+    fn quick_hang_up(down_ms: u64, seen: CallState) -> Vec<Press> {
+        let t0 = Instant::now();
+        let mut b = mp45_buttons();
+        let mut gate = PressGate::new();
+        let mut sent = Vec::new();
+        let mut send = |out: Outcome, ms: u64, gate: &mut PressGate| {
+            for p in out.presses {
+                if gate.allow_press(p, at(t0, ms)) {
+                    sent.push(p);
+                }
+            }
+        };
+        let first = b.report(mp45(), &[LINE_BUSY], RING, at(t0, 0));
+        assert!(first.presses.is_empty());
+        send(first, 0, &mut gate);
+        let lift = b.report(mp45(), &[LINE_BUSY, HOOK], RING, at(t0, 2));
+        assert!(lift.answering);
+        b.hook.sent(true); // the answering lights, written at once
+        send(lift, 2, &mut gate);
+        if seen.active {
+            // VISTA's state went live at ~4 ms; the headset hears it.
+            b.hook.call_live(true, at(t0, 4));
+            b.new_state();
+        }
+        let down = b.report(mp45(), &[], seen, at(t0, down_ms));
+        assert!(!down.answering, "putting it down never answers");
+        assert_eq!(down.hold, None, "nor holds a reject");
+        send(down, down_ms, &mut gate);
+        // The phone repeats nothing, but a stray report changes nothing.
+        let again = b.report(mp45(), &[], seen, at(t0, down_ms + 10));
+        assert_eq!(again, Outcome::default());
+        assert!(!b.busy_expired(at(t0, 0), seen), "the held line busy never rejects");
+        sent
+    }
+
+    #[test]
+    fn mp45_handset_down_1500_ms_after_answering_hangs_up_once() {
+        assert_eq!(quick_hang_up(1500, LIVE), vec![Press::Call, Press::Hangup]);
+    }
+
+    #[test]
+    fn mp45_handset_down_before_vista_turned_live_still_hangs_up() {
+        // 300 ms: inside MIN_GAP of the answer, and the headset still sees
+        // the ring (the answering contact is still connecting).
+        assert_eq!(quick_hang_up(300, RING), vec![Press::Call, Press::Hangup]);
+    }
+
+    #[test]
+    fn answering_by_lifting_marks_the_call_ours_on_the_hook_tracker() {
+        // Before VISTA's state turns live, the lift alone makes the call ours,
+        // so the phone's repeat of the hook ~1 s later is not a second press
+        // and putting the handset down hangs up.
+        let t0 = Instant::now();
+        let mut b = mp45_buttons();
+        let _ = b.report(mp45(), &[LINE_BUSY], RING, at(t0, 0));
+        let lift = b.report(mp45(), &[LINE_BUSY, HOOK], RING, at(t0, 2));
+        assert_eq!(lift.presses, vec![Press::Call]);
+        assert_eq!(b.hook.live_since, Some(at(t0, 2)), "the answer set call_live");
+        let repeat = b.report(mp45(), &[HOOK], RING, at(t0, 958));
+        assert_eq!(repeat, Outcome::default(), "the repeat is no press, no second answer");
+        let down = b.report(mp45(), &[], RING, at(t0, 1500));
+        assert_eq!(down.presses, vec![Press::Hangup]);
+    }
+
+    #[test]
+    fn a_ring_that_ends_after_a_lift_without_connecting_leaves_no_call() {
+        // The shell clears call_live when VISTA's state moves on without a
+        // live call (headset.rs apply): the handset going down then is no press.
+        let t0 = Instant::now();
+        let mut b = mp45_buttons();
+        let _ = b.report(mp45(), &[LINE_BUSY, HOOK], RING, at(t0, 0));
+        b.hook.sent(true);
+        // The answer failed; the state went RING → IDLE: apply.
+        b.hook.call_live(false, at(t0, 600));
+        b.new_state();
+        b.hook.sent(false);
+        let down = b.report(mp45(), &[], IDLE, at(t0, 5000));
+        assert!(down.presses.is_empty(), "{down:?}");
+    }
+
+    #[test]
+    fn a_poly_style_quick_second_tap_is_unchanged() {
+        // Momentary hook, as Poly's call button: the answer, then a second tap
+        // inside the old SETTLE window. It stays a call press (never a
+        // Hangup): within MIN_GAP the gate merges it, after that the page's
+        // double-tap guard (JUST_ANSWERED_MS) ignores it. Unchanged in 0.3.7.
+        let t0 = Instant::now();
+        let carries = Carries {
+            hook: true,
+            ..Default::default()
+        };
+        let mut b = Buttons::new(true);
+        b.hook.assume(false);
+        let mut gate = PressGate::new();
+        let answer = b.report(carries, &[HOOK], RING, at(t0, 0));
+        assert_eq!(answer.presses, vec![Press::Call]);
+        assert!(answer.answering);
+        assert!(gate.allow_press(Press::Call, at(t0, 0)));
+        let release = b.report(carries, &[], RING, at(t0, 150));
+        assert_eq!(release, Outcome::default(), "the release is nothing");
+        b.hook.sent(true);
+        b.hook.call_live(true, at(t0, 254));
+        b.new_state();
+        let tap = b.report(carries, &[HOOK], LIVE, at(t0, 500));
+        assert_eq!(tap.presses, vec![Press::Call], "never a Hangup");
+        assert!(!gate.allow_press(Press::Call, at(t0, 500)), "merged inside MIN_GAP");
+        let _ = b.report(carries, &[], LIVE, at(t0, 600));
+        let later = b.report(carries, &[HOOK], LIVE, at(t0, 1100));
+        assert_eq!(later.presses, vec![Press::Call], "still a call press for the page");
+        assert!(gate.allow_press(Press::Call, at(t0, 1100)));
     }
 
     #[test]
@@ -770,7 +1092,13 @@ mod tests {
             .hold
             .expect("held");
         // The call was answered on screen (or the caller gave up) meanwhile.
+        b.mute = true;
         b.new_state();
+        assert!(
+            !b.busy_expired(at0, RING),
+            "new_state dropped the held press itself (not just the state check)"
+        );
+        assert!(!b.mute, "and every new state starts unmuted");
         assert!(!b.busy_expired(at0, LIVE));
         let mut b = mp45_buttons();
         let at1 = b
@@ -787,6 +1115,66 @@ mod tests {
         let out = b.report(mp45(), &[LINE_BUSY], IDLE, at(t0, 0));
         assert_eq!(out.presses, vec![Press::Reject], "as before");
         assert_eq!(out.hold, None);
+    }
+
+    #[test]
+    fn line_busy_on_a_live_call_is_a_reject_press_at_once() {
+        // Not ringing (the call is live): nothing to pair with a lift.
+        let t0 = Instant::now();
+        let mut b = mp45_buttons();
+        b.hook.assume(true);
+        b.hook.sent(true);
+        b.hook.call_live(true, at(t0, 0));
+        let out = b.report(mp45(), &[HOOK, LINE_BUSY], LIVE, at(t0, 5000));
+        assert_eq!(out.presses, vec![Press::Reject]);
+        assert_eq!(out.hold, None);
+        assert!(!out.answering);
+    }
+
+    #[test]
+    fn an_on_hook_during_the_hold_keeps_the_hold() {
+        // The handset was left off the cradle (no call of ours); a call rings
+        // and Line Busy Tone comes; then the handset goes down. Going down is
+        // no press and no lift, so the held press still rejects.
+        let t0 = Instant::now();
+        let mut b = Buttons::new(false);
+        b.hook.assume(true);
+        let at0 = b
+            .report(mp45(), &[HOOK, LINE_BUSY], RING, at(t0, 0))
+            .hold
+            .expect("held");
+        let down = b.report(mp45(), &[], RING, at(t0, 100));
+        assert!(down.presses.is_empty(), "{down:?}");
+        assert_eq!(down.hold, None);
+        assert!(b.busy_expired(at0, RING), "the reject still goes out");
+    }
+
+    #[test]
+    fn busy_pair_boundaries_are_inclusive() {
+        let t0 = Instant::now();
+        // Line Busy Tone first, the lift exactly BUSY_PAIR later: one answer.
+        let mut h = BusyHold::default();
+        assert_eq!(h.press(true, at(t0, 0)), BusyPress::Hold(at(t0, 0)));
+        assert!(h.off_hook(at(t0, 400)), "exactly BUSY_PAIR: still the same lift");
+        assert!(!h.expire(at(t0, 0)), "taken by the lift");
+        // The lift first, Line Busy Tone exactly BUSY_PAIR later: answering.
+        let mut h = BusyHold::default();
+        assert!(!h.off_hook(at(t0, 0)));
+        assert_eq!(h.press(true, at(t0, 400)), BusyPress::Answering);
+        // One millisecond past it is too late, either way round.
+        let mut h = BusyHold::default();
+        assert!(!h.off_hook(at(t0, 0)));
+        assert_eq!(h.press(true, at(t0, 401)), BusyPress::Hold(at(t0, 401)));
+        // Not ringing: a reject press now, whatever the hook did.
+        let mut h = BusyHold::default();
+        assert!(!h.off_hook(at(t0, 0)));
+        assert_eq!(h.press(false, at(t0, 1)), BusyPress::Now);
+    }
+
+    #[test]
+    fn busy_pair_is_shorter_than_min_gap() {
+        // Also asserted when it compiles (next to BUSY_PAIR).
+        assert!(BUSY_PAIR < MIN_GAP);
     }
 
     #[test]
@@ -860,6 +1248,79 @@ mod tests {
             !b.report(carries, &[MUTE], IDLE, at(t0, 30)).mute_changed,
             "between calls mute is ignored"
         );
+    }
+
+    #[test]
+    fn an_on_off_mute_control_does_not_undo_a_screen_mute() {
+        let t0 = Instant::now();
+        let mut b = Buttons::new(false);
+        b.hook.assume(true);
+        let carries = Carries {
+            hook: true,
+            mute: true,
+            mute_absolute: true,
+            ..Default::default()
+        };
+        assert!(b.set_mute_from_call(true, LIVE), "muted on screen");
+        let other = b.report(carries, &[HOOK], LIVE, at(t0, 10));
+        assert!(!other.mute_changed, "a report about another control: still muted");
+        assert!(b.mute);
+        // The person mutes and unmutes on the headset itself: those count.
+        assert!(!b.report(carries, &[HOOK, MUTE], LIVE, at(t0, 20)).mute_changed, "already muted");
+        let off = b.report(carries, &[HOOK], LIVE, at(t0, 30));
+        assert!(off.mute_changed);
+        assert!(!b.mute);
+    }
+
+    #[test]
+    fn the_page_sets_mute_it_never_toggles_it() {
+        let mut b = mp45_buttons();
+        assert!(b.set_mute_from_call(true, LIVE));
+        assert!(b.mute);
+        assert!(!b.set_mute_from_call(true, LIVE), "the same again: no change");
+        assert!(b.mute, "SET, not toggled");
+        assert!(b.set_mute_from_call(false, LIVE));
+        assert!(!b.mute);
+        assert!(!b.set_mute_from_call(true, RING), "not while ringing");
+        assert!(!b.set_mute_from_call(true, IDLE), "not between calls");
+        assert!(!b.mute);
+    }
+
+    #[test]
+    fn a_mute_press_and_the_pages_echo_do_not_loop() {
+        // MP45 mute press (relative 0x2F) on a live call → the shell asks the
+        // page to mute (mute_script(true)) → Amazon reports muted → the page
+        // calls __VISTA_CALL_MUTED(true) → set_mute_from_call: no change.
+        let t0 = Instant::now();
+        let mut b = mp45_buttons();
+        b.hook.assume(true);
+        b.hook.sent(true);
+        b.hook.call_live(true, at(t0, 0));
+        let press = b.report(mp45(), &[HOOK, MUTE], LIVE, at(t0, 1000));
+        assert!(press.mute_changed);
+        assert!(press.presses.is_empty(), "mute is never a call press");
+        assert!(b.mute);
+        assert_eq!(
+            mute_script(b.mute),
+            "try{var w=window;if(typeof w.__VISTA_HEADSET_MUTE==='function'){w.__VISTA_HEADSET_MUTE(true)}}catch(e){}"
+        );
+        let release = b.report(mp45(), &[HOOK], LIVE, at(t0, 1001));
+        assert!(!release.mute_changed);
+        assert!(!b.set_mute_from_call(true, LIVE), "the page's echo is no change");
+        // Unmuted on screen: the light follows; the next press mutes again.
+        assert!(b.set_mute_from_call(false, LIVE));
+        let again = b.report(mp45(), &[HOOK, MUTE], LIVE, at(t0, 3000));
+        assert!(again.mute_changed);
+        assert!(b.mute);
+    }
+
+    #[test]
+    fn a_new_state_starts_unmuted_unless_amazon_is_muted() {
+        assert!(!mute_at_start(LIVE, None), "an older page: unmuted, as before");
+        assert!(!mute_at_start(LIVE, Some(false)));
+        assert!(mute_at_start(LIVE, Some(true)), "Amazon still muted: the light says so");
+        assert!(!mute_at_start(RING, Some(true)), "never while ringing");
+        assert!(!mute_at_start(IDLE, Some(true)), "never between calls");
     }
 
     #[test]
