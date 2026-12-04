@@ -956,6 +956,13 @@ static CALL_ACTIVE: AtomicBool = AtomicBool::new(false);
 // ({contactId, name, tag, number, startedAt}) — what the pop-up shows.
 static RINGING: Mutex<Option<serde_json::Value>> = Mutex::new(None);
 
+// The pop-up's Ignore just let the ringing call go (v0.3.8): until the Phone
+// tab next says whether a call is live, CALL_ACTIVE is still that ring's, so
+// the headset must not read it as a call in progress (it flashed a desk
+// phone's Off-Hook light, maybe its speaker). Cleared by the page's next
+// call-active signal and by the next ring.
+static LET_GO_HOLD: AtomicBool = AtomicBool::new(false);
+
 /// A call is live or ringing on this computer right now (a poisoned ring lock
 /// counts as ringing). The first step of the safety test that the Phone-tab
 /// recovery's automatic restart and an update's install both wait on
@@ -1018,6 +1025,7 @@ fn later_after(app: &AppHandle, ms: u64, job: impl FnOnce(&AppHandle) + Send + '
 /// voice page's job.
 fn set_call_active(app: &AppHandle, active: bool) {
     CALL_ACTIVE.store(active, Ordering::SeqCst);
+    LET_GO_HOLD.store(false, Ordering::SeqCst);
     headset_sync();
     #[cfg(windows)]
     {
@@ -1735,7 +1743,12 @@ fn decide_new_window(app: &AppHandle, from: &str, url: Url) -> NewWindowResponse
         return NewWindowResponse::Deny;
     }
     if url.as_str().starts_with(AGENT_READY_SENTINEL) {
-        phone_recovery::agent_ready(from);
+        // Close the sign-in window, nothing else (v0.3.8). The page sends
+        // this as "close the sign-in window" (on start, a hard reconnect, a
+        // manual or 3:30 AM reconnect, a halt), not only when its softphone
+        // works, so it must never count as a working softphone for the
+        // stuck-phone restart (Decision 3): the probe's agent and
+        // PHONE_STATE say that.
         later(app, close_login_window);
         return NewWindowResponse::Deny;
     }
@@ -1785,6 +1798,7 @@ fn decide_new_window(app: &AppHandle, from: &str, url: Url) -> NewWindowResponse
         }
         if let Some(info) = parse_ringing(&percent_decode(payload)) {
             *RINGING.lock().unwrap() = Some(info);
+            LET_GO_HOLD.store(false, Ordering::SeqCst);
             later(app, refresh_popup);
         }
         return NewWindowResponse::Deny;
@@ -2801,6 +2815,7 @@ fn popup_ignore(app: AppHandle, contact_id: String) {
                 .is_some_and(|cur| cur == contact_id);
             if same {
                 *ringing = None;
+                LET_GO_HOLD.store(true, Ordering::SeqCst);
             }
         }
         headset_sync();
@@ -2821,10 +2836,11 @@ fn popup_ignore(app: AppHandle, contact_id: String) {
 /// it is active AND no longer ringing here.
 fn headset_sync() {
     let ringing = RINGING.lock().unwrap().is_some();
-    headset::sync(headset::CallState {
+    headset::sync(headset::CallState::shown(
         ringing,
-        active: CALL_ACTIVE.load(Ordering::SeqCst) && !ringing,
-    });
+        CALL_ACTIVE.load(Ordering::SeqCst),
+        LET_GO_HOLD.load(Ordering::SeqCst),
+    ));
 }
 
 /// A headset button press, on the main thread. The Phone tab decides what it

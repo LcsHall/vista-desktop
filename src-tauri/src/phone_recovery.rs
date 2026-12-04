@@ -727,17 +727,6 @@ pub(crate) fn page_alive(from: &str) {
     });
 }
 
-/// AGENT_READY from `from`: the right person's softphone came up (Decision 3:
-/// the stuck clock starts over).
-pub(crate) fn agent_ready(from: &str) {
-    guarded("agent-ready", (), || {
-        let now = Instant::now();
-        if let Some(actions) = try_with_watch("agent-ready", |w| w.on_agent_ready(now, from)) {
-            log_only(actions);
-        }
-    });
-}
-
 /// PHONE_STATE from `from` (available | call | offline | connecting): a ready
 /// softphone cancels a pending restart.
 pub(crate) fn page_state(from: &str, state: &str) {

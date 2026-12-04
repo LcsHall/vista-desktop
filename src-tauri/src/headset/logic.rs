@@ -66,6 +66,22 @@ pub struct CallState {
     pub active: bool,
 }
 
+impl CallState {
+    /// The state the headset shows, from the shell's flags. The Phone page
+    /// raises CALL_ACTIVE as soon as a call starts ringing (it guards the
+    /// close button and sleep), so a call is live only once it is active AND
+    /// no longer ringing here, and not a ring the pop-up's Ignore just let go
+    /// (`let_go`, v0.3.8: CALL_ACTIVE is still that ring's until the page's
+    /// next call-active signal; reading it as live flashed a desk phone's
+    /// Off-Hook light, maybe its speaker).
+    pub fn shown(ringing: bool, call_active: bool, let_go: bool) -> Self {
+        CallState {
+            ringing,
+            active: call_active && !ringing && !let_go,
+        }
+    }
+}
+
 /// The headset lights VISTA drives.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Lights {
@@ -1534,6 +1550,23 @@ mod tests {
 
     fn at(base: Instant, ms: u64) -> Instant {
         base + Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn an_ignored_ring_never_shows_as_a_live_call() {
+        // Ringing: the ring light, never Off-Hook (CALL_ACTIVE is already up).
+        let ring = CallState::shown(true, true, false);
+        assert_eq!(ring, CallState { ringing: true, active: false });
+        assert!(lights_for(ring, false).ring && !lights_for(ring, false).off_hook);
+        // Ignore on the pop-up: the ring is gone, CALL_ACTIVE is still the
+        // ignored ring's until the page says otherwise → nothing lit.
+        let ignored = CallState::shown(false, true, true);
+        assert_eq!(ignored, CallState { ringing: false, active: false });
+        let lights = lights_for(ignored, false);
+        assert!(!lights.ring && !lights.off_hook, "{lights:?}");
+        // The page's next signal clears the hold: a call it says is live shows.
+        assert_eq!(CallState::shown(false, true, false), CallState { ringing: false, active: true });
+        assert_eq!(CallState::shown(false, false, false), CallState::default());
     }
 
     #[test]

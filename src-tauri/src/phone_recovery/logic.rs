@@ -2355,15 +2355,6 @@ impl Watch {
         self.stuck_last = None;
     }
 
-    /// The page's AGENT_READY sentinel from `label`: the right person's
-    /// softphone just came up (the page sends it only then).
-    pub fn on_agent_ready(&mut self, now: Instant, label: &str) -> Vec<Action> {
-        if !self.cur.as_ref().is_some_and(|c| c.label == label) {
-            return Vec::new();
-        }
-        self.softphone_up(now, "agent-ready")
-    }
-
     fn go_idle(&mut self) -> Vec<Action> {
         let mut out = Vec::new();
         self.reset_stuck();
@@ -4813,27 +4804,45 @@ mod tests {
         assert!(w.restart.is_none());
     }
 
+    /// v0.3.8 review: the page's AGENT_READY sentinel means "close the
+    /// sign-in window" (it is sent on start and on every reconnect, working
+    /// softphone or not), so the shell no longer hands it to the watch. Two
+    /// asks with only a stuck probe between arm the restart; the probe's
+    /// agent (or Available) is what counts as working.
     #[test]
-    fn the_agent_ready_sentinel_starts_the_clock_over() {
+    fn asks_with_only_a_stuck_page_between_arm_the_restart() {
         let t0 = Instant::now();
-        let mut w = loaded(t0);
-        let _ = w.on_agent_ready(secs(t0, 20), "tab-1");
+        let mut w = loaded_up(t0);
         let _ = w.on_page_reconnect(secs(t0, 80));
         let _ = w.on_webview_created(secs(t0, 82), "tab-2", 2, true);
         let _ = w.on_hooks(2, true);
-        let _ = w.on_agent_ready(secs(t0, 120), "tab-2");
+        let _ = answer(&mut w, secs(t0, 120), &stuck_page(), false);
         let (_, a) = w.on_page_reconnect(secs(t0, 200));
-        assert!(w.restart.is_none() && !tries_restart(&a), "a working softphone between the asks");
-        let _ = w.on_webview_created(secs(t0, 202), "tab-3", 3, true);
-        let _ = w.on_hooks(3, true);
-        let (_, b) = w.on_page_reconnect(secs(t0, 300));
-        assert!(stuck_armed(&w) && tries_restart(&b));
-        let c = w.on_agent_ready(secs(t0, 330), "tab-3");
-        assert!(has_log(&c, "restart canceled reason=softphone-up signal=agent-ready"));
+        assert!(stuck_armed(&w) && tries_restart(&a), "{:?}", logs(&a));
+        let b = answer(&mut w, secs(t0, 260), &working_page(), false);
+        assert!(has_log(&b, "restart canceled reason=softphone-up signal=agent"), "{:?}", logs(&b));
         assert!(w.restart.is_none());
-        // Another tab's sentinel changes nothing.
-        let d = w.on_agent_ready(secs(t0, 340), "tab-9");
-        assert!(d.is_empty());
+    }
+
+    /// The first softphone of a run never came up (an Amazon outage, say):
+    /// the page asking for fresh tabs all night never restarts VISTA (M1),
+    /// now that its "close the sign-in window" signal no longer counts.
+    #[test]
+    fn a_softphone_that_never_worked_this_run_never_restarts() {
+        let t0 = Instant::now();
+        let mut w = loaded(t0);
+        let mut t = 80;
+        let mut gen = 2;
+        while t < 4000 {
+            let (_, a) = w.on_page_reconnect(secs(t0, t));
+            assert!(!stuck_armed(&w) && !tries_restart(&a), "ask at {t}s: {:?}", logs(&a));
+            let _ = w.on_webview_created(secs(t0, t + 2), &format!("tab-{gen}"), gen, true);
+            let _ = w.on_hooks(gen, true);
+            let _ = answer(&mut w, secs(t0, t + 40), &stuck_page(), false);
+            gen += 1;
+            t += 600;
+        }
+        assert!(w.restart.is_none());
     }
 
     #[test]
@@ -4841,7 +4850,7 @@ mod tests {
         let t0 = Instant::now();
         let mut w = armed(t0);
         let reason = w.restart_reason();
-        let _ = w.on_agent_ready(secs(t0, 40), "tab-1");
+        let _ = answer(&mut w, secs(t0, 40), &working_page(), false);
         let _ = answer(&mut w, secs(t0, 50), &stuck_page(), false);
         let _ = answer(&mut w, secs(t0, 500), &stuck_page(), false);
         assert_eq!(w.restart_reason(), reason);
