@@ -862,9 +862,12 @@ const VOICE_BRIDGE_SCRIPT: &str = r#"(function () {
 /// before it ever touches it, and injected script text is never readable by
 /// the page. The shell additionally accepts it only from the Platform tab or
 /// a Phone tab whose page is on the Platform origin (decide_new_window).
+/// `.safe = true` (0.3.8) tells the page this app holds a restart for a ring,
+/// a payment screen and a shut-down and hands the Phone tab on
+/// (phone_recovery::page_restart); the page never asks an older app.
 fn restart_bridge_script() -> String {
     format!(
-        "(function () {{\n  if (window.top !== window || location.origin !== 'https://{host}') return;\n  var token = '{token}';\n  window.__VISTA_RESTART_APP = function () {{\n    window.open('{sentinel}' + token);\n  }};\n}})();",
+        "(function () {{\n  if (window.top !== window || location.origin !== 'https://{host}') return;\n  var token = '{token}';\n  window.__VISTA_RESTART_APP = function () {{\n    window.open('{sentinel}' + token);\n  }};\n  window.__VISTA_RESTART_APP.safe = true;\n}})();",
         host = PLATFORM_HOST,
         token = restart_token(),
         sentinel = RESTART_APP_SENTINEL,
@@ -1760,12 +1763,10 @@ fn decide_new_window(app: &AppHandle, from: &str, url: Url) -> NewWindowResponse
     }
     if let Some(token) = url.as_str().strip_prefix(RESTART_APP_SENTINEL) {
         if restart_allowed(app, from, token) {
-            later(app, |app| {
-                // Re-checked here: a call may have started in between.
-                if !CALL_ACTIVE.load(Ordering::SeqCst) {
-                    begin_exit(app, true);
-                }
-            });
+            // 0.3.8: held for a call or a ring, a payment screen or a Windows
+            // shut-down, all re-checked in the turn that closes VISTA; the
+            // Phone tab is handed to the next copy (phone_recovery).
+            later(app, phone_recovery::page_restart);
         }
         return NewWindowResponse::Deny;
     }

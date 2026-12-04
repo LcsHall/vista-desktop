@@ -79,11 +79,11 @@ use tauri::{AppHandle, Manager, Url};
 pub(crate) use self::logic::{is_vista_id, PLATFORM_HOST, SENTINEL_PREFIX};
 use self::logic::{
     handoff_json, history_from_read, history_json, install_held_line, is_payment_path,
-    normalize_history, parse_handoff, parse_history, restart_decision, safety_hold, split_owner,
-    unambiguous, utc_stamp, voice_url_for_owner, Action, ContentEvt, HistoryRead, HoldLog, NavDone,
-    NavStart, ProbeOutcome, RestartHold, Snapshot, Trigger, Watch, INSTALL_ANSWER_TIMEOUT,
-    INSTALL_CHECK_EVERY, INSTALL_POLL, PERIOD, REBUILD_GAP_MS, RESTART_CAP, RESTART_COOLDOWN_MS,
-    TICK,
+    normalize_history, page_restart_hold, parse_handoff, parse_history, restart_decision,
+    safety_hold, split_owner, unambiguous, utc_stamp, voice_url_for_owner, Action, ContentEvt,
+    HistoryRead, HoldLog, NavDone, NavStart, ProbeOutcome, RestartHold, Snapshot, Trigger, Watch,
+    INSTALL_ANSWER_TIMEOUT, INSTALL_CHECK_EVERY, INSTALL_POLL, PERIOD, REBUILD_GAP_MS, RESTART_CAP,
+    RESTART_COOLDOWN_MS, TICK,
 };
 
 use super::{
@@ -1069,6 +1069,44 @@ fn try_restart(app: &AppHandle) {
         log_sync("restart: begin_exit failed part-way, leaving now");
         finish_exit(app);
     }
+}
+
+/// The Phone page asked for a restart (0.3.8; owner 2026-12-04: after a
+/// person change or a Reconnect press a second softphone in the same running
+/// app sticks on "Initializing", and only a fresh engine brings it up). lib.rs
+/// already checked the launch token and that the ask came from the Phone or
+/// Platform tab on the Platform origin. Held for a call or a ring, a screen
+/// that can start a card-reader charge, or Windows shutting down
+/// (logic::page_restart_hold): logged, and the page rebuilds the Phone tab as
+/// before. Otherwise like the automatic restart: the Phone tab handed to the
+/// next copy, the line written before anything closes, RESTARTING (the old
+/// engine gets the longer exit wait, so the relaunch gets a fresh one), and
+/// begin_exit under catch_unwind. Not counted in the automatic restart's
+/// cooldown or its 3-in-6-hours cap: the page keeps its own limit (3 in 10
+/// minutes, across copies). All in one main-thread turn.
+pub(crate) fn page_restart(app: &AppHandle) {
+    guarded("page-restart", (), || {
+        if EXITING.load(Ordering::SeqCst) {
+            return; // already quitting or restarting
+        }
+        if let Some(word) =
+            page_restart_hold(call_or_ringing(), || payment_page_open(app), shutting_down)
+        {
+            log(format!("page restart held={word}"));
+            return;
+        }
+        if let Some(owner) = phone_owner(app) {
+            if let Err(e) = write_handoff(&owner, unix_ms()) {
+                log_sync(format!("handoff write failed kind={:?}", e.kind()));
+            }
+        }
+        log_sync("page restart now");
+        RESTARTING.store(true, Ordering::SeqCst);
+        if catch_unwind(AssertUnwindSafe(|| begin_exit(app, true))).is_err() {
+            log_sync("page restart: begin_exit failed part-way, leaving now");
+            finish_exit(app);
+        }
+    })
 }
 
 /// A restart held (a call, someone at the computer, a payment screen, the

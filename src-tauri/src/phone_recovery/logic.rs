@@ -911,6 +911,33 @@ pub fn safety_hold(
     None
 }
 
+/// The safety test for a restart the Phone page asks for (0.3.8; owner
+/// 2026-12-04: after a person change or a Reconnect press, VISTA restarts
+/// instead of starting a second softphone in the same running app). Someone
+/// is at the computer (they just signed in or pressed Reconnect), so there is
+/// no idle step. Like safety_hold otherwise, in its order: `call` (a call live
+/// or ringing), `payment-page` (a screen that can start a card-reader charge
+/// is open anywhere in VISTA: never closed under a charge), `shutdown`
+/// (Windows shutting down or signing out). None: restart now. Held, the page
+/// rebuilds the Phone tab as before. `payment_open` is asked only with no
+/// call, `shutting_down` only once the rest passed.
+pub fn page_restart_hold(
+    call_or_ringing: bool,
+    payment_open: impl FnOnce() -> bool,
+    shutting_down: impl FnOnce() -> bool,
+) -> Option<&'static str> {
+    if call_or_ringing {
+        return Some("call");
+    }
+    if payment_open() {
+        return Some("payment-page");
+    }
+    if shutting_down() {
+        return Some("shutdown");
+    }
+    None
+}
+
 /// The hold lines of an update install waiting for a safe moment: like the
 /// restart's (hold_due), at most once per reason per 10 minutes, counting the
 /// lines left out.
@@ -3331,6 +3358,52 @@ mod tests {
         assert_eq!(w.restart_hold_due(secs(t0, 160), "active"), Some(1));
         assert_eq!(w.restart_hold_due(secs(t0, 190), "payment-page"), Some(0));
         assert_eq!(w.restart_hold_due(secs(t0, 790), "payment-page"), Some(0));
+    }
+
+    #[test]
+    fn a_restart_the_page_asks_for_holds_for_a_call_a_payment_screen_or_a_shutdown() {
+        use std::cell::Cell;
+        let payment_asked = Cell::new(0u32);
+        let shutdown_asked = Cell::new(0u32);
+        let check = |call: bool, payment: bool, shutdown: bool| {
+            page_restart_hold(
+                call,
+                || {
+                    payment_asked.set(payment_asked.get() + 1);
+                    payment
+                },
+                || {
+                    shutdown_asked.set(shutdown_asked.get() + 1);
+                    shutdown
+                },
+            )
+        };
+        // A call or a ring holds first, and no web view is looked at.
+        assert_eq!(check(true, false, false), Some("call"));
+        assert_eq!(check(true, true, true), Some("call"));
+        assert_eq!((payment_asked.get(), shutdown_asked.get()), (0, 0));
+        // A payment screen anywhere in VISTA holds, however long it has been
+        // open (there is no idle step: someone just pressed Reconnect).
+        assert_eq!(check(false, true, false), Some("payment-page"));
+        assert_eq!(check(false, true, true), Some("payment-page"));
+        assert_eq!((payment_asked.get(), shutdown_asked.get()), (2, 0));
+        // Then Windows shutting down.
+        assert_eq!(check(false, false, true), Some("shutdown"));
+        assert_eq!((payment_asked.get(), shutdown_asked.get()), (3, 1));
+        // Nothing in the way: restart now.
+        assert_eq!(check(false, false, false), None);
+        assert_eq!((payment_asked.get(), shutdown_asked.get()), (4, 2));
+        // Never looser than the automatic restart's test for the same moment
+        // with nobody at the computer for an hour.
+        for call in [false, true] {
+            for payment in [false, true] {
+                for shutdown in [false, true] {
+                    let page = check(call, payment, shutdown);
+                    let auto = safety_hold(call, Some(u32::MAX), || payment, || shutdown);
+                    assert!(page.is_some() || auto.is_none(), "{call} {payment} {shutdown}");
+                }
+            }
+        }
     }
 
     #[test]
