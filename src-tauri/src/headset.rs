@@ -1347,7 +1347,7 @@ mod hid {
     }
 }
 
-/ ─── Route 2 (experiment): Windows' own Bluetooth (CallControl) ─────
+// ─── Route 2 (experiment): Windows' own Bluetooth (CallControl) ─────
 
 #[cfg(windows)]
 mod call_control {
