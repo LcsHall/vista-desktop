@@ -203,6 +203,11 @@ pub struct HookTracker {
     /// reporting on-hook (still booting, or idle after the replug) must never
     /// end the call by itself.
     wait_off_hook: bool,
+    /// VISTA is hanging up the call this phone dialled, because its handset
+    /// went back down before that call turned live (`Buttons::begin_state`).
+    /// Off-Hook stays off meanwhile (`Buttons::lights`), so lifting the
+    /// handset again is catching up, never a press.
+    dial_hanging_up: bool,
 }
 
 impl HookTracker {
@@ -238,6 +243,7 @@ impl HookTracker {
     pub fn found(&mut self, call_live: bool) {
         self.last = if call_live { None } else { Some(false) };
         self.wait_off_hook = call_live;
+        self.dial_hanging_up = false;
     }
 
     /// The Off-Hook light is now `off_hook`.
@@ -315,6 +321,15 @@ impl HookTracker {
                     // (`Buttons::lights`), but even if that write failed, a
                     // lift on a held call is never "catching up".
                     return Some(Press::Resume);
+                }
+                if off_hook && self.dial_hanging_up {
+                    // Lifted again on the call this phone dialled, which is
+                    // being hung up because the handset went down before it
+                    // turned live: its Off-Hook light was kept off, so this
+                    // is catching up, nobody pressed. Whatever the page did
+                    // with that hang-up, the handset is up again now.
+                    self.dial_hanging_up = false;
+                    return None;
                 }
                 if off_hook == self.light {
                     // Lifted to take a call answered on screen: catching up
@@ -577,10 +592,18 @@ pub const SLOW_QUIET: Duration = Duration::from_millis(4000);
 /// lift that went with the number (or a bounce of it) must never reach the
 /// page as a press that could hang the new call up.
 pub const AFTER_DIAL: Duration = Duration::from_millis(3000);
+/// A handset put back down after the phone started a dial, before VISTA's
+/// call turned live, hangs that call up as soon as it does, if it does within
+/// this of the dial (`Buttons::begin_state`). Streams usually shows the new
+/// call within a second or two (agent.connect, then onConnecting, then the
+/// shell's STATE_SETTLE).
+pub const DIAL_CONNECT_WAIT: Duration = Duration::from_millis(10_000);
 /// More keys than this is no phone number: dropped, never dialled.
 pub const MAX_KEYS: usize = 24;
-// Checked when it compiles: a burst always ends after its own keys.
+// Checked when it compiles: a burst always ends after its own keys, and a
+// put-down is remembered for at least as long as call presses are ignored.
 const _: () = assert!(BURST_GAP.as_millis() < BURST_END.as_millis());
+const _: () = assert!(AFTER_DIAL.as_millis() < DIAL_CONNECT_WAIT.as_millis());
 
 // What the keypad did, for headset.log. Fixed texts, never a digit (G10).
 pub const NOTE_DIAL: &str = "phone keypad: a number with the handset up: to the Phone page to dial";
@@ -594,6 +617,10 @@ pub const NOTE_LIVE_BURST: &str = "phone keypad: a burst of keys during the call
 pub const NOTE_LIFT_WITH_NUMBER: &str =
     "phone keypad: handset lifted with a number typed: no call press";
 pub const NOTE_CALL_AFTER_DIAL: &str = "call press right after a phone dial: ignored";
+pub const NOTE_DOWN_AFTER_DIAL: &str =
+    "phone keypad: handset put down before the phone's call went through: it is hung up as soon as it does";
+pub const NOTE_DIAL_AGAIN: &str =
+    "phone keypad: another number right after a phone dial: not dialled";
 
 /// The key a Phone Key usage stands for: '0' to '9', '*' or '#'. Phone Keys
 /// A to D (and anything else) are no key for VISTA.
@@ -626,8 +653,18 @@ pub fn phone_key_char(usage: u16) -> Option<char> {
 ///     burst is ignored.
 ///   * The handset lift that goes with a number is no call press, and no call
 ///     press counts for AFTER_DIAL after the phone starts a dial.
+///   * A number complete within AFTER_DIAL of the phone's last dial (its Call
+///     key re-sending the number while the first call is still on its way)
+///     is never dialled: one dial, never two calls.
+///   * The handset put back down after the phone started a dial, before
+///     VISTA's call turned live, is remembered: that call is hung up as soon
+///     as it turns live (`Buttons::begin_state`, within DIAL_CONNECT_WAIT).
+///     Lifting the handset again first undoes it, so a bounce does nothing.
 ///   * A ring or a call (connecting or live) drops whatever was collected.
 ///     Nothing is ever queued: a number dials at once or never.
+///   * The first report after the device was found only teaches where the
+///     handset is (it may have been off the cradle all along): it is a lift
+///     only for a number waiting for one, or for a burst.
 ///
 /// During VISTA's call (connecting or live), each key pressed on its own is
 /// a keypad tone, BURST_GAP late (to see that no burst follows); a burst
@@ -656,10 +693,18 @@ pub struct DialCollector {
     /// The rest of the current burst is ignored (it was dialled, or '#' ended
     /// it).
     skip_run: bool,
-    /// The handset as the last report showed it (the Hook Switch bit).
-    hook_up: bool,
+    /// The handset as the last report showed it (the Hook Switch bit); None
+    /// until a report since the device was found has shown it.
+    hook_up: Option<bool>,
     /// When this phone last started a dial.
     dialed_at: Option<Instant>,
+    /// That dial has not shown up as VISTA's call yet (no call and no ring
+    /// since): a put-down now may be about it.
+    dial_waiting: bool,
+    /// The handset went back down after that dial, before VISTA's call
+    /// turned live (cleared when it is lifted again, or by any new call
+    /// state: `take_down_after_dial`).
+    down_after_dial: bool,
     /// A keypad tone held back BURST_GAP, to see whether a burst follows.
     tone: Option<(char, Instant)>,
     /// A burst is arriving during the call: its keys are no tones.
@@ -680,20 +725,50 @@ impl DialCollector {
         !self.keys.is_empty() || self.overflow
     }
 
+    /// The handset is known to be up (a report since the device was found
+    /// showed it so).
+    fn up(&self) -> bool {
+        self.hook_up == Some(true)
+    }
+
     /// VISTA's call state changed: a ring or a call drops the number being
-    /// collected (never queued), and any keypad tone still held back. The
-    /// hook bit, the last key's time and the last dial are kept.
+    /// collected (never queued), any keypad tone still held back, and a
+    /// put-down after the last dial (`Buttons::begin_state` reads that one
+    /// first). The hook bit, the last key's time and the last dial are kept.
     pub fn new_state(&mut self) {
         self.clear_number();
         self.skip_run = false;
         self.tone = None;
         self.tone_burst = false;
+        self.down_after_dial = false;
     }
 
     /// True for AFTER_DIAL after this phone started a dial.
     pub fn after_dial(&self, now: Instant) -> bool {
         self.dialed_at
             .is_some_and(|t| now.saturating_duration_since(t) < AFTER_DIAL)
+    }
+
+    /// The phone's last dial may still be on its way to becoming VISTA's
+    /// call: no call or ring since, and within DIAL_CONNECT_WAIT.
+    fn dial_pending(&self, now: Instant) -> bool {
+        self.dial_waiting
+            && self
+                .dialed_at
+                .is_some_and(|t| now.saturating_duration_since(t) < DIAL_CONNECT_WAIT)
+    }
+
+    /// VISTA's call state is changing to `state`: true when the handset went
+    /// back down after the phone's dial (and stayed down) and that dial is
+    /// recent enough for the new call to be the one it started. Read once:
+    /// any new call state forgets the put-down, and a call or a ring means
+    /// the dial is no longer waiting (a later put-down is not about it).
+    pub fn take_down_after_dial(&mut self, state: CallState, now: Instant) -> bool {
+        let down = std::mem::take(&mut self.down_after_dial) && self.dial_pending(now);
+        if state.active || state.ringing {
+            self.dial_waiting = false;
+        }
+        down
     }
 
     /// A keypad key went down (`c`: '0' to '9', '*' or '#'), with VISTA's
@@ -766,11 +841,34 @@ impl DialCollector {
     /// is a lift that belongs to the number (it was being typed, or this lift
     /// just dialled it): no call press for the page.
     pub fn hook(&mut self, up: bool, state: CallState, now: Instant, out: &mut Outcome) -> bool {
-        let rose = up && !self.hook_up;
-        let fell = !up && self.hook_up;
-        self.hook_up = up;
+        let before = self.hook_up.replace(up);
         if state.ringing || state.active {
             return false;
+        }
+        if up {
+            // Up (again): a put-down after the phone's dial is undone.
+            self.down_after_dial = false;
+        } else if before == Some(true) && self.dial_pending(now) {
+            // Put back down after the phone started a dial, before VISTA's
+            // call turned live: that call is hung up as soon as it does
+            // (`Buttons::begin_state`), unless the handset comes back up.
+            self.down_after_dial = true;
+            out.key_notes.push(NOTE_DOWN_AFTER_DIAL);
+        }
+        // The first report since the device was found only says where the
+        // handset is: it may have been up all along. It is the lift only for
+        // a number waiting for one, or for a burst (the phone sends its
+        // stored number as the handset goes up).
+        let first = before.is_none();
+        let rose = up
+            && (before == Some(false)
+                || (first && (self.await_lift.is_some() || self.burst)));
+        let fell = !up && before == Some(true);
+        if first && up && !rose && self.collecting() {
+            // Up in the report that brought the first key: the handset was
+            // already up. The number goes on as typed with the handset up
+            // (SLOW_QUIET or '#'), and this report is no call press.
+            return true;
         }
         if rose {
             if let Some(until) = self.await_lift {
@@ -828,7 +926,7 @@ impl DialCollector {
         if quiet < BURST_END {
             return;
         }
-        if self.burst || self.lifted || !self.hook_up {
+        if self.burst || self.lifted || !self.up() {
             self.finish(last + BURST_END, now, out);
         } else if quiet >= SLOW_QUIET {
             self.finish(now, now, out);
@@ -843,7 +941,7 @@ impl DialCollector {
         } else if !self.collecting() {
             None
         } else {
-            let quiet = if self.burst || self.lifted || !self.hook_up {
+            let quiet = if self.burst || self.lifted || !self.up() {
                 BURST_END
             } else {
                 SLOW_QUIET
@@ -864,7 +962,7 @@ impl DialCollector {
             self.clear_number();
         } else if self.keys.is_empty() {
             self.clear_number();
-        } else if self.hook_up {
+        } else if self.up() {
             self.dial(now, out);
         } else {
             self.await_lift = Some(end + LIFT_WAIT);
@@ -872,10 +970,22 @@ impl DialCollector {
     }
 
     fn dial(&mut self, now: Instant, out: &mut Outcome) {
+        if self.after_dial(now) {
+            // The phone's Call key re-sending the number (or another one)
+            // while the first dial is still on its way: VISTA's state and the
+            // page may not show that call yet, so this would be a second
+            // call. C4: dial once, never queue. AFTER_DIAL spans the gap.
+            self.clear_number();
+            self.skip_run = true;
+            out.key_notes.push(NOTE_DIAL_AGAIN);
+            return;
+        }
         let number = std::mem::take(&mut self.keys);
         self.clear_number();
         self.skip_run = true;
         self.dialed_at = Some(now);
+        self.dial_waiting = true;
+        self.down_after_dial = false;
         out.keys.push(KeyAction::Dial(number));
         out.key_notes.push(NOTE_DIAL);
     }
@@ -1136,16 +1246,27 @@ impl Buttons {
         self.hook.held
     }
 
+    /// A desk phone's Off-Hook light follows its handset right now (the
+    /// caller on hold, or the phone's own call being hung up): the shell
+    /// rewrites the lights after a report while this holds, or held just
+    /// before it.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn off_hook_follows_handset(&self) -> bool {
+        self.hook.held || self.hook.dial_hanging_up
+    }
+
     /// The lights for VISTA's `state`, as this device shows them: Ring and
     /// Off-Hook from the call state, Mute as the Phone page confirmed it, Hold
     /// while the caller is on hold on the live call. A desk phone's Off-Hook
-    /// is off while the caller is on hold and its handset is down, or not
-    /// known to be up yet (owner 2026-12-03: put down on hold keeps the hold;
-    /// the phone must not open its speaker on a held call).
+    /// is off while its handset is down, or not known to be up yet, and the
+    /// caller is on hold (owner 2026-12-03: put down on hold keeps the hold;
+    /// the phone must not open its speaker on a held call) or the call the
+    /// phone dialled is being hung up (`begin_state`).
     pub fn lights(&self, state: CallState) -> Lights {
         let mut l = lights_for(state, self.mute);
         l.hold = state.active && self.hook.held;
-        if l.hold && self.hook.kind == HookKind::Cradle && self.hook.last != Some(true) {
+        let dark = l.hold || (state.active && self.hook.dial_hanging_up);
+        if dark && self.hook.kind == HookKind::Cradle && self.hook.last != Some(true) {
             l.off_hook = false;
         }
         l
@@ -1155,17 +1276,34 @@ impl Buttons {
     /// ours while it is live; every ring and call starts unmuted and off hold
     /// unless the Phone page last reported otherwise (`mute_at_start`,
     /// `held_at_start`), with nothing held back and nothing collected.
+    ///
+    /// Some(Press::Hangup) when the new state is the call this desk phone
+    /// just dialled and its handset went back down before the call turned
+    /// live (C4; within DIAL_CONNECT_WAIT of the dial, still down now): the
+    /// shell sends that hang-up at once, and Off-Hook stays off meanwhile so
+    /// the phone doesn't open its speaker. Before the call existed there was
+    /// nothing to hang up; now it is VISTA's call, the owner's rule holds
+    /// ("handset down = always hang up"). The page ends an outbound call that
+    /// is still connecting (a plain call).
     pub fn begin_state(
         &mut self,
         state: CallState,
         page_mute: Option<bool>,
         page_held: Option<bool>,
         now: Instant,
-    ) {
+    ) -> Option<Press> {
+        // Read before new_state forgets it: every new state consumes it.
+        let down_after_dial = self.dial.take_down_after_dial(state, now);
+        let end_dial = down_after_dial
+            && state.active
+            && self.hook.kind == HookKind::Cradle
+            && self.hook.last == Some(false);
         self.hook.call_live(state.active, now);
         self.new_state();
         self.mute = mute_at_start(state, page_mute);
         self.hook.held = held_at_start(state, page_held);
+        self.hook.dial_hanging_up = end_dial;
+        end_dial.then_some(Press::Hangup)
     }
 
     /// The device was just found, with VISTA's call state `state` (the
@@ -1200,6 +1338,7 @@ impl Buttons {
     pub fn new_state(&mut self) {
         self.mute = false;
         self.hook.held = false;
+        self.hook.dial_hanging_up = false;
         self.busy.clear();
         self.answered = false;
         self.mute_asked = None;
@@ -2588,6 +2727,222 @@ mod tests {
         assert_eq!(later.presses, vec![Press::Call]);
     }
 
+    /// A fresh MP45 dials TEST_NUMBER from its keypad (typed with the handset
+    /// down, then lifted): the time of the dial, the handset up.
+    fn dialled_from_the_phone(b: &mut Buttons, t0: Instant) -> u64 {
+        let (last, _) = send_keys(b, TEST_NUMBER, &[], IDLE, t0, 0, 1);
+        let _ = b.report(mp45(), &[HOOK], IDLE, at(t0, last + 1));
+        assert_eq!(b.tick(IDLE, at(t0, last + 150)).keys, vec![dial(TEST_NUMBER)]);
+        last + 150
+    }
+
+    #[test]
+    fn a_handset_put_down_before_the_phones_call_turns_live_hangs_it_up_when_it_does() {
+        // Lifted (the phone dials), then put straight back down while VISTA
+        // is still idle: Streams has not shown the new call yet, so there is
+        // nothing to hang up. In real life the number may be 911 typed by
+        // mistake. When the call turns live it is hung up at once, exactly
+        // once, and Off-Hook stays off so the phone never opens its speaker.
+        let t0 = Instant::now();
+        let mut b = mp45_buttons();
+        let d = dialled_from_the_phone(&mut b, t0);
+        let down = b.report(mp45(), &[], IDLE, at(t0, d + 300));
+        assert!(down.presses.is_empty(), "no call of ours yet: {down:?}");
+        assert_eq!(down.key_notes, vec![NOTE_DOWN_AFTER_DIAL]);
+        // onConnecting, then STATE_SETTLE: VISTA's call is live.
+        assert_eq!(
+            b.begin_state(LIVE, None, None, at(t0, d + 1500)),
+            Some(Press::Hangup)
+        );
+        assert_eq!(press_kind(Press::Hangup, false), "hangup");
+        assert!(b.off_hook_follows_handset());
+        let l = b.lights(LIVE);
+        assert!(!l.off_hook && !l.ring, "handset down: Off-Hook stays off");
+        b.hook.sent(l.off_hook);
+        // The handset staying down adds nothing.
+        let still = b.report(mp45(), &[], LIVE, at(t0, d + 1600));
+        assert!(still.presses.is_empty(), "{still:?}");
+        // The page ends the call: idle, all dark, nothing left over.
+        assert_eq!(b.begin_state(IDLE, None, None, at(t0, d + 2000)), None);
+        assert_eq!(b.lights(IDLE), Lights::default());
+        assert!(!b.off_hook_follows_handset());
+        assert_eq!(b.begin_state(LIVE, None, None, at(t0, d + 2500)), None, "only once");
+        assert!(b.lights(LIVE).off_hook);
+    }
+
+    #[test]
+    fn a_put_down_after_a_phone_dial_is_undone_by_a_lift_and_forgotten_by_any_new_state() {
+        let t0 = Instant::now();
+
+        // A bounce (down, up) before the call turns live: nothing.
+        let mut b = mp45_buttons();
+        let d = dialled_from_the_phone(&mut b, t0);
+        let _ = b.report(mp45(), &[], IDLE, at(t0, d + 100));
+        let _ = b.report(mp45(), &[HOOK], IDLE, at(t0, d + 200));
+        assert_eq!(b.begin_state(LIVE, None, None, at(t0, d + 900)), None);
+        assert!(b.lights(LIVE).off_hook, "the handset is up: an ordinary call");
+
+        // Down when the call turned live, then lifted again before the page
+        // ended it: the lift is catching up (no press, even past AFTER_DIAL),
+        // Off-Hook comes back, and the next put-down is an ordinary hang-up.
+        let mut b = mp45_buttons();
+        let d = dialled_from_the_phone(&mut b, t0);
+        let _ = b.report(mp45(), &[], IDLE, at(t0, d + 300));
+        assert_eq!(
+            b.begin_state(LIVE, None, None, at(t0, d + 1200)),
+            Some(Press::Hangup)
+        );
+        let off_hook = b.lights(LIVE).off_hook;
+        assert!(!off_hook);
+        b.hook.sent(off_hook);
+        let lift = b.report(mp45(), &[HOOK], LIVE, at(t0, d + 5000));
+        assert!(lift.presses.is_empty(), "{lift:?}");
+        assert!(!b.off_hook_follows_handset());
+        assert!(b.lights(LIVE).off_hook, "handset up: Off-Hook back on");
+        b.hook.sent(true);
+        let end = b.report(mp45(), &[], LIVE, at(t0, d + 9000));
+        assert_eq!(end.presses, vec![Press::Hangup]);
+
+        // A ring in between forgets the put-down: a call answered on screen
+        // afterwards is never hung up by it.
+        let mut b = mp45_buttons();
+        let d = dialled_from_the_phone(&mut b, t0);
+        let _ = b.report(mp45(), &[], IDLE, at(t0, d + 300));
+        assert_eq!(b.begin_state(RING, None, None, at(t0, d + 800)), None);
+        assert_eq!(b.begin_state(LIVE, None, None, at(t0, d + 1500)), None);
+        assert!(b.lights(LIVE).off_hook);
+
+        // A call that turns live only after DIAL_CONNECT_WAIT is not taken
+        // for the phone's dial.
+        let mut b = mp45_buttons();
+        let d = dialled_from_the_phone(&mut b, t0);
+        let _ = b.report(mp45(), &[], IDLE, at(t0, d + 300));
+        assert_eq!(b.begin_state(LIVE, None, None, at(t0, d + 10_000)), None);
+        assert!(b.lights(LIVE).off_hook);
+
+        // A put-down after DIAL_CONNECT_WAIT is nothing to remember.
+        let mut b = mp45_buttons();
+        let d = dialled_from_the_phone(&mut b, t0);
+        let late = b.report(mp45(), &[], IDLE, at(t0, d + 10_500));
+        assert!(late.presses.is_empty() && late.key_notes.is_empty(), "{late:?}");
+        assert_eq!(b.begin_state(LIVE, None, None, at(t0, d + 11_000)), None);
+
+        // The dial became VISTA's call (handset up) and that call is over
+        // already; the handset put down afterwards is not about it: a call
+        // placed on screen right after is never hung up by it.
+        let mut b = mp45_buttons();
+        let d = dialled_from_the_phone(&mut b, t0);
+        assert_eq!(b.begin_state(LIVE, None, None, at(t0, d + 800)), None);
+        b.hook.sent(true);
+        assert_eq!(b.begin_state(IDLE, None, None, at(t0, d + 2000)), None);
+        b.hook.sent(false);
+        let down = b.report(mp45(), &[], IDLE, at(t0, d + 2500));
+        assert!(down.presses.is_empty() && down.key_notes.is_empty(), "{down:?}");
+        assert_eq!(b.begin_state(LIVE, None, None, at(t0, d + 4000)), None);
+        assert!(b.lights(LIVE).off_hook);
+    }
+
+    #[test]
+    fn a_number_again_right_after_a_phone_dial_is_never_a_second_call() {
+        // Lifted, typed slowly, dialled after SLOW_QUIET; then the MP45's
+        // Call key re-sends the number as a burst before VISTA's call shows.
+        // Nothing yet says a call is under way, so only the collector can
+        // stop a second agent.connect.
+        let t0 = Instant::now();
+        let mut b = mp45_buttons();
+        let _ = b.report(mp45(), &[HOOK], IDLE, at(t0, 0));
+        let (last, _) = send_keys(&mut b, TEST_NUMBER, &[HOOK], IDLE, t0, 1000, 700);
+        let quiet = b.tick(IDLE, at(t0, last + 4000));
+        assert_eq!(quiet.keys, vec![dial(TEST_NUMBER)]);
+        let d = last + 4000;
+        let (again, outs) = send_keys(&mut b, TEST_NUMBER, &[HOOK], IDLE, t0, d + 500, 1);
+        assert!(all_keys(&outs).is_empty() && all_presses(&outs).is_empty());
+        let end = b.tick(IDLE, at(t0, again + 150));
+        assert!(end.keys.is_empty(), "never a second call: {end:?}");
+        assert_eq!(end.key_notes, vec![NOTE_DIAL_AGAIN]);
+        assert_eq!(end.wake, None, "nothing kept for later");
+        assert!(b.tick(IDLE, at(t0, again + 2000)).keys.is_empty(), "never queued");
+        // Once AFTER_DIAL is over (the first call failed or ended), the
+        // phone's redial dials again.
+        let (redial, _) = send_keys(&mut b, TEST_NUMBER, &[HOOK], IDLE, t0, d + 3000, 1);
+        assert_eq!(
+            b.tick(IDLE, at(t0, redial + 150)).keys,
+            vec![dial(TEST_NUMBER)]
+        );
+
+        // '#' ends a slow number, then the Call key: the same.
+        let mut c = mp45_buttons();
+        let _ = c.report(mp45(), &[HOOK], IDLE, at(t0, 0));
+        let (last, _) = send_keys(&mut c, TEST_NUMBER, &[HOOK], IDLE, t0, 1000, 600);
+        let (pound, outs) = send_keys(&mut c, "#", &[HOOK], IDLE, t0, last + 800, 1);
+        assert_eq!(all_keys(&outs), vec![dial(TEST_NUMBER)]);
+        let (again, _) = send_keys(&mut c, TEST_NUMBER, &[HOOK], IDLE, t0, pound + 400, 1);
+        let end = c.tick(IDLE, at(t0, again + 150));
+        assert!(end.keys.is_empty(), "{end:?}");
+        assert_eq!(end.key_notes, vec![NOTE_DIAL_AGAIN]);
+    }
+
+    #[test]
+    fn the_first_report_after_the_phone_is_found_only_teaches_where_the_handset_is() {
+        let t0 = Instant::now();
+        // Found while VISTA is idle with its handset off the cradle: the
+        // phone reports on change only, so its first report is the first key
+        // typed, hook bit set. No lift: the number goes on as typed with the
+        // handset up and dials once, after SLOW_QUIET, never one key alone.
+        // (The scan assumes on-hook; also with the tracker knowing better.)
+        for tracker_knows_up in [false, true] {
+            let mut b = mp45_buttons();
+            if tracker_knows_up {
+                b.hook.assume(true);
+            }
+            let mut outs = Vec::new();
+            let mut ms = 0;
+            for c in TEST_NUMBER.chars() {
+                let (_, o) = send_keys(&mut b, &c.to_string(), &[HOOK], IDLE, t0, ms, 1);
+                outs.extend(o);
+                // The keypad timer runs as it would in the app.
+                outs.push(b.tick(IDLE, at(t0, ms + 150)));
+                ms += 700;
+            }
+            let last = ms - 700;
+            assert!(all_keys(&outs).is_empty(), "{tracker_knows_up}: {outs:?}");
+            assert!(all_presses(&outs).is_empty(), "{tracker_knows_up}: no call press");
+            assert!(b.tick(IDLE, at(t0, last + 3999)).keys.is_empty());
+            assert_eq!(
+                b.tick(IDLE, at(t0, last + 4000)).keys,
+                vec![dial(TEST_NUMBER)]
+            );
+        }
+
+        // Found with the handset up, then the phone's Call key re-sends its
+        // stored number (a burst, hook bit held: 12-03) as the first report:
+        // dialled once, no call press.
+        let mut b = mp45_buttons();
+        let (last, outs) = send_keys(&mut b, TEST_NUMBER, &[HOOK], IDLE, t0, 0, 1);
+        assert!(all_presses(&outs).is_empty(), "{outs:?}");
+        assert_eq!(b.tick(IDLE, at(t0, last + 150)).keys, vec![dial(TEST_NUMBER)]);
+
+        // A phone whose keys come in reports without the hook bit: the number
+        // waits for its lift with the handset's place unknown, and the first
+        // hook report (up) is that lift.
+        let mut b = mp45_buttons();
+        let keys_only = Carries {
+            keys: true,
+            ..Default::default()
+        };
+        let mut ms = 0;
+        for u in usages_of(TEST_NUMBER) {
+            let _ = b.report(keys_only, &[u], IDLE, at(t0, ms));
+            let _ = b.report(keys_only, &[], IDLE, at(t0, ms));
+            ms += 1;
+        }
+        let last = ms - 1;
+        assert!(b.tick(IDLE, at(t0, last + 150)).keys.is_empty(), "not known to be up");
+        let lift = b.report(mp45(), &[HOOK], IDLE, at(t0, last + 500));
+        assert_eq!(lift.keys, vec![dial(TEST_NUMBER)]);
+        assert!(lift.presses.is_empty(), "{lift:?}");
+    }
+
     #[test]
     fn single_keys_during_a_call_become_tones_one_each() {
         let t0 = Instant::now();
@@ -2690,6 +3045,8 @@ mod tests {
             NOTE_LIVE_BURST,
             NOTE_LIFT_WITH_NUMBER,
             NOTE_CALL_AFTER_DIAL,
+            NOTE_DOWN_AFTER_DIAL,
+            NOTE_DIAL_AGAIN,
             LOG_DIAL_SENT,
             LOG_DIAL_BUSY,
             LOG_DIAL_NO_TAB,

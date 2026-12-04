@@ -50,7 +50,10 @@
 //     goes to the Phone page (window.__VISTA_HEADSET_DIAL, crate::
 //     on_headset_dial), which decides the rest. Keys pressed during VISTA's
 //     call become keypad tones (window.__VISTA_HEADSET_DTMF). No digit is
-//     ever written to headset.log (logic::usages_for_log).
+//     ever written to headset.log (logic::usages_for_log). A handset put
+//     back down before the phone's call turned live hangs that call up the
+//     moment it does (apply, logic::Buttons::begin_state); the phone
+//     re-sending a number right after its dial is never a second call.
 //   * Hold: the page reports its caller on hold (window.__VISTA_CALL_HELD,
 //     set_call_held). The Hold light follows; a desk phone's Off-Hook is off
 //     while the caller is held and the handset is down; lifting the handset
@@ -507,7 +510,9 @@ mod hid {
                     if state != current {
                         current = state;
                         for dev in open_devices() {
-                            apply(&dev, state);
+                            if let Some(press) = apply(&dev, state) {
+                                fire(&app, press, "usb headset");
+                            }
                         }
                     }
                     if let Some(m) = muted {
@@ -541,10 +546,14 @@ mod hid {
         }
     }
 
-    /// Bring one headset's lights in step with VISTA's call state.
-    fn apply(dev: &Device, state: CallState) {
+    /// Bring one headset's lights in step with VISTA's call state. Some(press)
+    /// when the new state needs one sent (the control thread fires it): the
+    /// call this desk phone just dialled turned live with its handset already
+    /// put back down (logic::Buttons::begin_state), which hangs it up.
+    fn apply(dev: &Device, state: CallState) -> Option<Press> {
         let now = Instant::now();
         let mut st = dev.st.lock().unwrap_or_else(|e| e.into_inner());
+        let mut press = None;
         if state != st.state {
             // The call is ours while VISTA's call is live. Any other new
             // state ends that, including a ring that ended after this handset
@@ -554,12 +563,22 @@ mod hid {
             // last reported otherwise (mute_at_start, held_at_start); a held
             // Line Busy Tone press, an unanswered mute request and a number
             // being typed on the phone are dropped.
-            st.buttons
+            press = st
+                .buttons
                 .begin_state(state, super::call_muted(), super::call_held(), now);
         }
         st.state = state;
+        // With that hang-up under way, Off-Hook stays off (Buttons::lights).
         let lights = st.buttons.lights(state);
         write_lights(dev, &mut st, lights, false);
+        drop(st);
+        if press.is_some() {
+            log(format!(
+                "{}: the handset went back down before the phone's call went through: hang up that call now",
+                dev.name
+            ));
+        }
+        press
     }
 
     /// The Phone page reported Amazon's mute: SET this headset's mute to it
@@ -1155,6 +1174,10 @@ mod hid {
             flash: mine(dev.flash),
             keys: mine(dev.keys),
         };
+        // Off-Hook following the handset before this report (a caller on
+        // hold, the phone's own call being hung up): a lift in this report
+        // can end that, and the lights must then catch up.
+        let followed = st.buttons.off_hook_follows_handset();
         let out = st
             .buttons
             .report(carries, tel.as_deref().unwrap_or(&[]), state, now);
@@ -1172,10 +1195,12 @@ mod hid {
                 hold: false,
             };
             write_lights(dev, &mut st, lights, false);
-        } else if state.active && st.buttons.held() {
-            // The caller is on hold: a desk phone's Off-Hook follows its
-            // handset (off while it is down, back on at once when it is
-            // lifted to take the caller back). Unchanged lights are not sent.
+        } else if state.active && (followed || st.buttons.off_hook_follows_handset()) {
+            // The caller is on hold, or the call the phone dialled is being
+            // hung up: a desk phone's Off-Hook follows its handset (off while
+            // it is down, back on at once when it is lifted to take the
+            // caller back, or lifted again on that call). Unchanged lights are
+            // not sent.
             let lights = st.buttons.lights(state);
             write_lights(dev, &mut st, lights, false);
         }
