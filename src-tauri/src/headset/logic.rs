@@ -1438,6 +1438,22 @@ pub fn headset_note(code: &str) -> Option<&'static str> {
     }
 }
 
+/// G30: may a tab send a call signal (the shell's call_signal_allowed)?
+/// `phone_page`: the tab hosts the Phone page right now; `arming`: the signal
+/// arms something (a call going live, a ring, Mute or Hold on); `armed_last`:
+/// this tab sent the last accepted arming signal. Returns (allowed, remember
+/// this tab as the one that armed). Arming only from the Phone page; clearing
+/// also from the tab that armed, wherever its page has gone since (the Phone
+/// page's clean-up can run after a client-side navigation already left
+/// /voice), and never from any other tab.
+pub fn call_signal_rule(phone_page: bool, arming: bool, armed_last: bool) -> (bool, bool) {
+    if phone_page {
+        (true, arming)
+    } else {
+        (!arming && armed_last, false)
+    }
+}
+
 /// True when `digits` is something the phone may hand the page to dial: 1 to
 /// MAX_KEYS of '0' to '9', '*' and '#'.
 pub fn dialable(digits: &str) -> bool {
@@ -2941,6 +2957,29 @@ mod tests {
         let lift = b.report(mp45(), &[HOOK], IDLE, at(t0, last + 500));
         assert_eq!(lift.keys, vec![dial(TEST_NUMBER)]);
         assert!(lift.presses.is_empty(), "{lift:?}");
+    }
+
+    #[test]
+    fn g30_call_signals_arm_only_from_the_phone_page_and_clear_from_the_tab_that_armed() {
+        assert_eq!(call_signal_rule(true, true, false), (true, true), "armed and remembered");
+        assert_eq!(call_signal_rule(true, true, true), (true, true));
+        assert_eq!(call_signal_rule(true, false, false), (true, false), "the Phone page clears");
+        assert_eq!(
+            call_signal_rule(false, true, true),
+            (false, false),
+            "off /voice nothing arms, not even the tab that armed"
+        );
+        assert_eq!(call_signal_rule(false, true, false), (false, false));
+        assert_eq!(
+            call_signal_rule(false, false, true),
+            (true, false),
+            "its 'call over' after leaving /voice still counts"
+        );
+        assert_eq!(
+            call_signal_rule(false, false, false),
+            (false, false),
+            "no other tab clears"
+        );
     }
 
     #[test]

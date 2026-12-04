@@ -1207,12 +1207,11 @@ pub fn run() {
                 .on_new_window(move |url, _features| decide_new_window(&nw_app, PLATFORM_TAB, url))
                 .on_navigation(move |nav_url| {
                     if let Some(flag) = nav_url.as_str().strip_prefix(CALL_SENTINEL) {
-                        // Only while the Platform tab shows the Phone page
-                        // (G30).
-                        if from_phone_tab(&nav_plat_app, PLATFORM_TAB) {
-                            set_call_active(&nav_plat_app, flag.starts_with('1'));
-                        } else {
-                            not_from_phone_tab(PLATFORM_TAB, "call active");
+                        // Only while the Platform tab shows the Phone page,
+                        // or its "call over" after leaving it (G30).
+                        let active = flag.starts_with('1');
+                        if call_signal_allowed(&nav_plat_app, PLATFORM_TAB, active, "call active") {
+                            set_call_active(&nav_plat_app, active);
                         }
                         return false; // cancel the sentinel nav; page stays put
                     }
@@ -1556,6 +1555,37 @@ fn not_from_phone_tab(label: &str, what: &str) {
     ));
 }
 
+/// The tab whose Phone page last sent an arming call signal (G30): its
+/// clearing signals still count after its page has left /voice.
+static CALL_SIGNAL_TAB: Mutex<Option<String>> = Mutex::new(None);
+
+/// May tab `label` send this call signal (v0.3.7, G30)? One that arms
+/// something (`arming`: a call going live, a ring, Mute or Hold on) only
+/// from the Phone page (`from_phone_tab`), and that tab is remembered. One
+/// that clears (call over, ring over, Mute or Hold off) also from the tab
+/// that last armed, wherever its page is now: leaving /voice in the Platform
+/// tab by a sidebar link changes the tab's address before the Phone page's
+/// clean-up sends its "call over", and refusing that would leave the close
+/// guard, the sleep block, the desk phone's lights and "a call is live here"
+/// (no dialling from the phone) stuck on. Clearing only relaxes a guard. A
+/// refused signal is noted in headset.log (`what` and the tab's label only).
+fn call_signal_allowed(app: &AppHandle, label: &str, arming: bool, what: &str) -> bool {
+    let phone_page = from_phone_tab(app, label);
+    let allowed = {
+        let mut armed_by = CALL_SIGNAL_TAB.lock().unwrap_or_else(|e| e.into_inner());
+        let (allowed, remember) =
+            headset::call_signal_rule(phone_page, arming, armed_by.as_deref() == Some(label));
+        if remember {
+            *armed_by = Some(label.to_string());
+        }
+        allowed
+    };
+    if !allowed {
+        not_from_phone_tab(label, what);
+    }
+    allowed
+}
+
 // ─── Auto-update ────────────────────────────────────────────────────────
 
 /// Check the GitHub Releases feed once at startup; on a newer signed build,
@@ -1663,13 +1693,13 @@ fn decide_new_window(app: &AppHandle, from: &str, url: Url) -> NewWindowResponse
     // Voice-bridge sentinels arrive as window.open() (see VOICE_BRIDGE_SCRIPT
     // beforeunload note) — consume them here, open nothing.
     // The call signals below ring the desk phone, light its Mute and Hold and
-    // arm the call-active close guard: only the Phone page may send them
-    // (v0.3.7, G30). The bridge script runs in every tab.
+    // arm the call-active close guard: only the Phone page may send them, and
+    // the tab that last armed may still clear them (v0.3.7, G30,
+    // call_signal_allowed). The bridge script runs in every tab.
     if let Some(flag) = url.as_str().strip_prefix(CALL_SENTINEL) {
-        if from_phone_tab(app, from) {
-            set_call_active(app, flag.starts_with('1'));
-        } else {
-            not_from_phone_tab(from, "call active");
+        let active = flag.starts_with('1');
+        if call_signal_allowed(app, from, active, "call active") {
+            set_call_active(app, active);
         }
         return NewWindowResponse::Deny;
     }
@@ -1677,10 +1707,9 @@ fn decide_new_window(app: &AppHandle, from: &str, url: Url) -> NewWindowResponse
         // Amazon's mute (v0.3.7): the headsets' Mute light follows it. Only a
         // value is stored and a message queued here; the HID writes run on
         // the headset control thread.
-        if from_phone_tab(app, from) {
-            headset::set_call_muted(flag.starts_with('1'));
-        } else {
-            not_from_phone_tab(from, "call muted");
+        let muted = flag.starts_with('1');
+        if call_signal_allowed(app, from, muted, "call muted") {
+            headset::set_call_muted(muted);
         }
         return NewWindowResponse::Deny;
     }
@@ -1688,10 +1717,9 @@ fn decide_new_window(app: &AppHandle, from: &str, url: Url) -> NewWindowResponse
         // The caller on hold (v0.3.7): the Hold light, a desk phone's
         // Off-Hook and lift-to-resume follow it. As with mute, the HID work
         // runs on the headset control thread.
-        if from_phone_tab(app, from) {
-            headset::set_call_held(flag.starts_with('1'));
-        } else {
-            not_from_phone_tab(from, "call held");
+        let held = flag.starts_with('1');
+        if call_signal_allowed(app, from, held, "call held") {
+            headset::set_call_held(held);
         }
         return NewWindowResponse::Deny;
     }
@@ -1752,8 +1780,7 @@ fn decide_new_window(app: &AppHandle, from: &str, url: Url) -> NewWindowResponse
         return NewWindowResponse::Deny;
     }
     if let Some(payload) = url.as_str().strip_prefix(CALL_RINGING_SENTINEL) {
-        if !from_phone_tab(app, from) {
-            not_from_phone_tab(from, "call ringing");
+        if !call_signal_allowed(app, from, true, "call ringing") {
             return NewWindowResponse::Deny;
         }
         if let Some(info) = parse_ringing(&percent_decode(payload)) {
@@ -1763,8 +1790,7 @@ fn decide_new_window(app: &AppHandle, from: &str, url: Url) -> NewWindowResponse
         return NewWindowResponse::Deny;
     }
     if let Some(id) = url.as_str().strip_prefix(CALL_RING_OVER_SENTINEL) {
-        if !from_phone_tab(app, from) {
-            not_from_phone_tab(from, "ring over");
+        if !call_signal_allowed(app, from, false, "ring over") {
             return NewWindowResponse::Deny;
         }
         let id = percent_decode(id);
@@ -2406,11 +2432,11 @@ fn open_tab_ex(app: &AppHandle, url: Url, background: bool, pin_owner: Option<St
                 return false; // cancel the sentinel nav; the tab is closing
             }
             if let Some(flag) = nav_url.as_str().strip_prefix(CALL_SENTINEL) {
-                // Only from the Phone page (G30).
-                if from_phone_tab(&nav_app, &nav_label) {
-                    set_call_active(&nav_app, flag.starts_with('1'));
-                } else {
-                    not_from_phone_tab(&nav_label, "call active");
+                // Only from the Phone page, or its "call over" after leaving
+                // it (G30).
+                let active = flag.starts_with('1');
+                if call_signal_allowed(&nav_app, &nav_label, active, "call active") {
+                    set_call_active(&nav_app, active);
                 }
                 return false; // cancel the sentinel nav; the page stays put
             }
