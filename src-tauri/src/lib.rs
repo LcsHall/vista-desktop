@@ -1764,9 +1764,11 @@ fn decide_new_window(app: &AppHandle, from: &str, url: Url) -> NewWindowResponse
     if let Some(token) = url.as_str().strip_prefix(RESTART_APP_SENTINEL) {
         if restart_allowed(app, from, token) {
             // 0.3.8: held for a call or a ring, a payment screen or a Windows
-            // shut-down, all re-checked in the turn that closes VISTA; the
-            // Phone tab is handed to the next copy (phone_recovery).
-            later(app, phone_recovery::page_restart);
+            // shut-down, all re-checked in the turn that closes VISTA (the tab
+            // that asked is told why); the Phone tab is handed to the next
+            // copy (phone_recovery).
+            let from = from.to_string();
+            later(app, move |app| phone_recovery::page_restart(app, &from));
         }
         return NewWindowResponse::Deny;
     }

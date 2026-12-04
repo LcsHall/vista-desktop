@@ -1075,16 +1075,18 @@ fn try_restart(app: &AppHandle) {
 /// person change or a Reconnect press a second softphone in the same running
 /// app sticks on "Initializing", and only a fresh engine brings it up). lib.rs
 /// already checked the launch token and that the ask came from the Phone or
-/// Platform tab on the Platform origin. Held for a call or a ring, a screen
-/// that can start a card-reader charge, or Windows shutting down
-/// (logic::page_restart_hold): logged, and the page rebuilds the Phone tab as
-/// before. Otherwise like the automatic restart: the Phone tab handed to the
+/// Platform tab on the Platform origin (`from`, its label). Held for a call or
+/// a ring, a screen that can start a card-reader charge, or Windows shutting
+/// down (logic::page_restart_hold): logged, and the page that asked is told
+/// why (window.__VISTA_RESTART_HELD; on a payment screen it says to finish or
+/// close that screen, then press Reconnect: owner 2026-12-04). Otherwise like
+/// the automatic restart: the Phone tab handed to the
 /// next copy, the line written before anything closes, RESTARTING (the old
 /// engine gets the longer exit wait, so the relaunch gets a fresh one), and
 /// begin_exit under catch_unwind. Not counted in the automatic restart's
 /// cooldown or its 3-in-6-hours cap: the page keeps its own limit (3 in 10
 /// minutes, across copies). All in one main-thread turn.
-pub(crate) fn page_restart(app: &AppHandle) {
+pub(crate) fn page_restart(app: &AppHandle, from: &str) {
     guarded("page-restart", (), || {
         if EXITING.load(Ordering::SeqCst) {
             return; // already quitting or restarting
@@ -1093,6 +1095,14 @@ pub(crate) fn page_restart(app: &AppHandle) {
             page_restart_hold(call_or_ringing(), || payment_page_open(app), shutting_down)
         {
             log(format!("page restart held={word}"));
+            // The word is one of page_restart_hold's own: nothing from a page
+            // goes into the script.
+            if let Some(wv) = app.get_webview(from) {
+                let script = format!(
+                    "try{{window.__VISTA_RESTART_HELD&&window.__VISTA_RESTART_HELD('{word}')}}catch(e){{}}"
+                );
+                let _ = wv.eval(&script);
+            }
             return;
         }
         if let Some(owner) = phone_owner(app) {
