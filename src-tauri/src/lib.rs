@@ -757,6 +757,12 @@ const CALL_RING_OVER_SENTINEL: &str = "https://vista-desktop.invalid/__call_ring
 // included (headset::set_call_muted). Older pages never send it: the light
 // then follows the headset's own button only, as in 0.3.6.
 const CALL_MUTED_SENTINEL: &str = "https://vista-desktop.invalid/__call_muted__/";
+// Fired by the Phone tab whenever its caller goes on or off hold, followed by
+// 1 (on hold) or 0 (v0.3.7, round 2). The desk phone's Hold light follows;
+// with the caller on hold its Off-Hook goes off while the handset is down, and
+// lifting the handset takes the caller back (headset::set_call_held). Older
+// pages never send it: no Hold light, and lifting never resumes.
+const CALL_HELD_SENTINEL: &str = "https://vista-desktop.invalid/__call_held__/";
 // The Phone or Platform page's LAST resort (v0.3.1): restart the whole app.
 // David's Phone tab (2026-11-19) stuck on "Initializing…" for hours because
 // the jam lived in this process's WebView2 engine, which rebuilding the tab
@@ -796,6 +802,8 @@ const _: () = {
     assert!(has_prefix(CALL_RINGING_SENTINEL, p));
     assert!(has_prefix(CALL_RING_OVER_SENTINEL, p));
     assert!(has_prefix(CALL_MUTED_SENTINEL, p));
+    assert!(has_prefix(CALL_HELD_SENTINEL, p));
+    assert!(has_prefix(headset::HEADSET_NOTE_SENTINEL, p));
     assert!(has_prefix(RESTART_APP_SENTINEL, p));
 };
 
@@ -839,6 +847,9 @@ const VOICE_BRIDGE_SCRIPT: &str = r#"(function () {
   };
   window.__VISTA_CALL_MUTED = function (muted) {
     window.open('https://vista-desktop.invalid/__call_muted__/' + (muted ? '1' : '0'));
+  };
+  window.__VISTA_CALL_HELD = function (held) {
+    window.open('https://vista-desktop.invalid/__call_held__/' + (held ? '1' : '0'));
   };
 })();"#;
 
@@ -1624,6 +1635,22 @@ fn decide_new_window(app: &AppHandle, from: &str, url: Url) -> NewWindowResponse
         // value is stored and a message queued here; the HID writes run on
         // the headset control thread.
         headset::set_call_muted(flag.starts_with('1'));
+        return NewWindowResponse::Deny;
+    }
+    if let Some(flag) = url.as_str().strip_prefix(CALL_HELD_SENTINEL) {
+        // The caller on hold (v0.3.7): the Hold light, a desk phone's
+        // Off-Hook and lift-to-resume follow it. As with mute, the HID work
+        // runs on the headset control thread.
+        headset::set_call_held(flag.starts_with('1'));
+        return NewWindowResponse::Deny;
+    }
+    if let Some(code) = url.as_str().strip_prefix(headset::HEADSET_NOTE_SENTINEL) {
+        // A note from the shell's own keypad scripts in the Phone tab (e.g.
+        // "this page can't dial from the phone"): a fixed line in
+        // headset.log, nothing else.
+        if let Some(line) = headset::headset_note(code) {
+            headset::log(line);
+        }
         return NewWindowResponse::Deny;
     }
     if url.as_str().starts_with(AGENT_READY_SENTINEL) {
@@ -2527,6 +2554,11 @@ fn close_tab_impl(app: &AppHandle, label: &str, force: bool) {
         *RINGING.lock().unwrap() = None;
         headset_sync();
         hide_popup(app);
+        // With no Phone page left, nothing it said about Amazon's mute or a
+        // caller on hold still holds (v0.3.7).
+        if phone_tab_label(app).is_none() {
+            headset::page_gone();
+        }
     }
     if let Some(next) = &reactivate {
         activate(app, next);
@@ -2736,18 +2768,84 @@ fn on_headset_press(app: &AppHandle, press: headset::Press) {
             if ringing_id.is_some() { " (a call still rings here)" } else { "" }
         ));
     }
+    if kind == "resume" {
+        // A desk phone's handset lifted with the caller on hold (v0.3.7):
+        // the page takes the caller back; a page without 'resume' in its
+        // hook's kinds gets nothing at all (press_script). Nothing comes to
+        // the front.
+        headset::log("press: take the held caller back, to the Phone tab");
+    }
     if let Some(wv) = app.get_webview(&label) {
         let script = headset::press_script(kind, ringing_id.as_deref());
         let _ = wv.eval(&script);
     }
 }
 
-/// The headset's mute control changed the call's mute during a live call
-/// (v0.3.7; the Yealink MP45 mutes nothing itself), on the main thread. Every
-/// Phone tab is asked, the same way a press is given to the page
-/// (headset::mute_script): a page with a live call mutes or unmutes Amazon,
-/// any other does nothing, and a page from before 0.3.7 has no hook (the
-/// headset's light alone, as before).
+/// A number typed on a desk phone (v0.3.7), on the main thread: handed to the
+/// first Phone tab only, so it is dialled once (headset::dial_script). The
+/// page decides the rest (a leading 9, 911, whether this desk may call out,
+/// the caller ID). Never while a call rings or is live here, never queued,
+/// nothing comes to the front, and headset.log gets fixed words only: no
+/// digit, no count of digits.
+fn on_headset_dial(app: &AppHandle, digits: &str) {
+    if EXITING.load(Ordering::SeqCst) {
+        return;
+    }
+    if call_or_ringing() {
+        headset::log(headset::LOG_DIAL_BUSY);
+        return;
+    }
+    let Some(script) = headset::dial_script(digits) else {
+        headset::log(headset::LOG_DIAL_NOT_A_NUMBER);
+        return;
+    };
+    let Some(wv) = phone_tab_label(app).and_then(|label| app.get_webview(&label)) else {
+        headset::log(headset::LOG_DIAL_NO_TAB);
+        return;
+    };
+    headset::log(headset::LOG_DIAL_SENT);
+    let _ = wv.eval(&script);
+}
+
+/// A key pressed on a desk phone during the call here (v0.3.7), on the main
+/// thread: every Phone tab is asked, as for mute, and the one with the
+/// connected call sends it as a keypad tone (headset::dtmf_script); the rest
+/// ignore it. Logged in fixed words only, never the key.
+fn on_headset_dtmf(app: &AppHandle, key: char) {
+    if EXITING.load(Ordering::SeqCst) {
+        return;
+    }
+    if !CALL_ACTIVE.load(Ordering::SeqCst) {
+        headset::log(headset::LOG_TONE_NO_CALL);
+        return;
+    }
+    let Some(script) = headset::dtmf_script(key) else {
+        return;
+    };
+    let labels = {
+        let s = app.state::<Mutex<TabState>>();
+        let s = s.lock().unwrap();
+        s.voice.clone()
+    };
+    if labels.is_empty() {
+        headset::log(headset::LOG_TONE_NO_CALL);
+        return;
+    }
+    headset::log(headset::LOG_TONE_SENT);
+    for label in labels {
+        if let Some(wv) = app.get_webview(&label) {
+            let _ = wv.eval(&script);
+        }
+    }
+}
+
+/// The headset's mute control asks for a mute during a live call (v0.3.7;
+/// the Yealink MP45 mutes nothing itself), on the main thread. Every Phone
+/// tab is asked, the same way a press is given to the page
+/// (headset::mute_script): a page with a live call mutes or unmutes Amazon
+/// and answers with Amazon's mute (window.__VISTA_CALL_MUTED), which is what
+/// the Mute light then shows; a page from before 0.3.7 has no hook and never
+/// answers, so the light stays off.
 fn on_headset_mute(app: &AppHandle, on: bool) {
     if EXITING.load(Ordering::SeqCst) {
         return;

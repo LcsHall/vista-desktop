@@ -40,6 +40,23 @@
 //     Switch is a cradle (absolute, on a device with a dial pad, or the MP45
 //     by USB id: logic::classify_hook). A headset's absolute (toggle) Hook
 //     Switch keeps the 0.3.6 rules, double-tap guards included.
+//
+// 0.3.7, second round (owner decisions and the phone audit, 2026-12-03):
+//   * The Mute light changes only when the Phone page confirms Amazon's mute
+//     (set_call_muted). A mute key press only ASKS the page; with no answer
+//     within logic::MUTE_ANSWER it is logged and the light stays as it was,
+//     so an older page never lights Mute.
+//   * Dial from the desk phone's keypad (logic::DialCollector): the number
+//     goes to the Phone page (window.__VISTA_HEADSET_DIAL, crate::
+//     on_headset_dial), which decides the rest. Keys pressed during VISTA's
+//     call become keypad tones (window.__VISTA_HEADSET_DTMF). No digit is
+//     ever written to headset.log (logic::usages_for_log).
+//   * Hold: the page reports its caller on hold (window.__VISTA_CALL_HELD,
+//     set_call_held). The Hold light follows; a desk phone's Off-Hook is off
+//     while the caller is held and the handset is down; lifting the handset
+//     then is Press::Resume (kind 'resume', nothing for an older page).
+//   * A phone found mid-call (a replug, a wake) never hangs up by itself
+//     (logic::HookTracker::found).
 
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
@@ -89,10 +106,21 @@ static LAST_STATE: Mutex<Option<CallState>> = Mutex::new(None);
 /// None until a page reports it (pages before 0.3.7 never do).
 static CALL_MUTED: Mutex<Option<bool>> = Mutex::new(None);
 
+/// Whether the caller is on hold on VISTA's call, as the Phone page last
+/// reported it (window.__VISTA_CALL_HELD); None until a page reports it, and
+/// again whenever VISTA's call is not live (a hold never outlives its call).
+static CALL_HELD: Mutex<Option<bool>> = Mutex::new(None);
+
 /// Amazon's mute as the Phone page last reported it, if it has.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn call_muted() -> Option<bool> {
     *CALL_MUTED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether the caller is on hold, as the Phone page last reported it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn call_held() -> Option<bool> {
+    *CALL_HELD.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Start both routes. Called once from the app's setup.
@@ -135,6 +163,11 @@ pub fn sync(state: CallState) {
         }
         *last = Some(state);
     }
+    if !state.active {
+        // No live call: no caller on hold. Set before the control thread
+        // hears the state, so the next call never starts held.
+        *CALL_HELD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
     log(format!(
         "state: ringing={} active={}",
         state.ringing, state.active
@@ -151,10 +184,11 @@ pub fn sync(state: CallState) {
 /// The Phone page reported Amazon's mute (window.__VISTA_CALL_MUTED, the
 /// __call_muted__ sentinel; lib.rs decide_new_window). Every connected
 /// headset's mute is SET to it while VISTA's call is live there, and its Mute
-/// light follows: mute and unmute clicked on screen show on the phone, and the
-/// page's echo of a mute this headset asked for changes nothing (no loop).
-/// Between calls only the value is kept, for the next call's start
-/// (logic::mute_at_start). Cheap: the HID work runs on the control thread.
+/// light follows: mute and unmute clicked on screen show on the phone, and so
+/// does the page's answer to a mute key press (0.3.7, C1': the only thing
+/// that ever changes the light during a call). Between calls only the value
+/// is kept, for the next call's start (logic::mute_at_start). Cheap: the HID
+/// work runs on the control thread.
 pub fn set_call_muted(muted: bool) {
     let before = CALL_MUTED
         .lock()
@@ -170,10 +204,40 @@ pub fn set_call_muted(muted: bool) {
     }
 }
 
+/// The Phone page reported whether its caller is on hold
+/// (window.__VISTA_CALL_HELD, the __call_held__ sentinel; lib.rs
+/// decide_new_window, Phone tabs only). Every connected headset's Hold light
+/// follows while VISTA's call is live; a desk phone's Off-Hook goes off while
+/// the caller is held and its handset is down, and lifting the handset then
+/// takes the caller back (Press::Resume). Cheap: the HID work runs on the
+/// control thread.
+pub fn set_call_held(held: bool) {
+    let before = CALL_HELD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(held);
+    log(format!(
+        "page: caller on hold={held}{}",
+        if before == Some(held) { " (unchanged)" } else { "" }
+    ));
+    #[cfg(windows)]
+    {
+        hid::on_call_held(held);
+    }
+}
+
+/// The last Phone tab closed: what its page said about Amazon's mute and its
+/// caller on hold no longer holds. The next page reports both afresh.
+pub fn page_gone() {
+    *CALL_MUTED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *CALL_HELD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    log("page: no Phone tab left: its mute and hold are forgotten");
+}
+
 /// A press arrived from `source`: through the gate, then to the main thread,
 /// where the shell gives it to the Phone tab (crate::on_headset_press). A
-/// cradle's Hangup is never held back by the answer press before it
-/// (PressGate::allow_press).
+/// cradle's Hangup is never held back by the answer press before it, but one
+/// right after a Resume is (PressGate::allow_press).
 #[cfg_attr(not(windows), allow(dead_code))]
 fn fire(app: &AppHandle, press: Press, source: &str) {
     let allowed = GATE
@@ -190,17 +254,34 @@ fn fire(app: &AppHandle, press: Press, source: &str) {
     crate::later(app, move |app| crate::on_headset_press(app, press));
 }
 
-/// The headset's own mute control changed the call's mute during a live call
-/// (0.3.7): the shell asks the Phone tab(s) to mute or unmute Amazon too
-/// (crate::on_headset_mute, logic::mute_script). An older page without the
-/// hook keeps only the light, as 0.3.6 did.
+/// The headset's own mute control asks for a mute on VISTA's live call
+/// (0.3.7): the shell asks the Phone tab(s) to mute or unmute Amazon
+/// (crate::on_headset_mute, logic::mute_script). The Mute light changes only
+/// when the page answers (set_call_muted); an older page never answers, so
+/// its light never claims a mute.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn mute_to_page(app: &AppHandle, on: bool, source: &str) {
     log(format!(
-        "mute {} from {source}: to the Phone page",
+        "mute {} asked from {source}: to the Phone page",
         if on { "on" } else { "off" }
     ));
     crate::later(app, move |app| crate::on_headset_mute(app, on));
+}
+
+/// A number typed on a desk phone, for the Phone tab to dial (0.3.7):
+/// crate::on_headset_dial on the main thread. The number itself is never
+/// logged (crate::on_headset_dial logs fixed texts only).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn dial_to_page(app: &AppHandle, digits: String) {
+    crate::later(app, move |app| crate::on_headset_dial(app, &digits));
+}
+
+/// A key pressed on a desk phone during VISTA's call, for the Phone tab to
+/// send as a keypad tone (0.3.7): crate::on_headset_dtmf on the main thread.
+/// Never logged by value.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn dtmf_to_page(app: &AppHandle, key: char) {
+    crate::later(app, move |app| crate::on_headset_dtmf(app, key));
 }
 
 // ─── Route 1: USB headset adapters (HID Telephony) ──────────────────
@@ -208,9 +289,10 @@ fn mute_to_page(app: &AppHandle, on: bool, source: &str) {
 #[cfg(windows)]
 mod hid {
     use super::{
-        classify_hook, fire, has_phone_keypad, lights_for, log, mute_at_start, mute_to_page,
-        Buttons, CallState, Carries, HookKind, Lights, Press, BUSY_PAIR, TEL_DROP, TEL_FLASH,
-        TEL_HOOK_SWITCH, TEL_LINE_BUSY_TONE, TEL_PHONE_MUTE,
+        classify_hook, dial_to_page, dtmf_to_page, fire, has_phone_keypad, log, mute_to_page,
+        usages_for_log, Buttons, CallState, Carries, HookKind, KeyAction, Lights, Press,
+        BUSY_PAIR, MUTE_ANSWER, TEL_DROP, TEL_FLASH, TEL_HOOK_SWITCH, TEL_LINE_BUSY_TONE,
+        TEL_PHONE_KEY_0, TEL_PHONE_MUTE,
     };
     use std::collections::{HashMap, HashSet};
     use std::sync::mpsc::{self, RecvTimeoutError};
@@ -242,9 +324,14 @@ mod hid {
     const LED_MUTE: u16 = 0x09;
     const LED_OFF_HOOK: u16 = 0x17;
     const LED_RING: u16 = 0x18;
+    /// The Hold light (LED page 0x08, usage 0x20; HID Usage Tables 1.5, 11).
+    const LED_HOLD: u16 = 0x20;
     const RESCAN: Duration = Duration::from_secs(3);
     /// How long after a press the headset's lights are re-asserted.
     const RESYNC: Duration = Duration::from_millis(2000);
+    /// A keypad timer this long past its time without running (its thread
+    /// never started, or died) no longer stops a new one being set.
+    const KEY_TIMER_STALE: Duration = Duration::from_millis(1000);
 
     // HidP_SetUsages writes into the report buffer; windows-rs 0.61 types that
     // buffer as a shared slice, so it gets its own binding with a mutable one.
@@ -305,16 +392,22 @@ mod hid {
         ring: bool,
         off_hook: bool,
         mute: bool,
+        hold: bool,
     }
 
     struct DevState {
-        /// Hook tracker, the headset's own mute, button memory.
+        /// Hook tracker, the call's mute and hold as the page confirmed them,
+        /// the keypad, button memory.
         buttons: Buttons,
         /// The lights last set (None: never set since opened = all off).
         lights: Option<Lights>,
         state: CallState,
         /// What each input report last showed, so the log keeps only changes.
+        /// Keypad keys appear only as "key" (logic::usages_for_log).
         logged: HashMap<u8, String>,
+        /// When the keypad timer that is set will run, if one is
+        /// (schedule_keys).
+        tick_at: Option<Instant>,
     }
 
     struct Device {
@@ -333,6 +426,9 @@ mod hid {
         busy: Option<InputAt>,
         drop: Option<InputAt>,
         flash: Option<InputAt>,
+        /// A desk phone's keypad (Phone Key 0's report): dial from the phone
+        /// and keypad tones (0.3.7).
+        keys: Option<InputAt>,
         outputs: Vec<OutputAt>,
         st: Mutex<DevState>,
     }
@@ -343,37 +439,15 @@ mod hid {
         State(CallState),
         /// Amazon's mute, as the Phone page reported it (set_call_muted).
         Muted(bool),
+        /// The caller on hold or not, as the Phone page reported it
+        /// (set_call_held).
+        Held(bool),
     }
 
     static DEVICES: Mutex<Vec<Arc<Device>>> = Mutex::new(Vec::new());
     static TX: OnceLock<Mutex<mpsc::Sender<Msg>>> = OnceLock::new();
-    /// The headset's own mute during the current call, by device path, so a
-    /// headset re-detected mid-call (unplug, wake) is never un-muted by us.
-    static MUTE_BY_PATH: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
     /// Headsets whose reads failed right after opening: left alone a while.
     static COOLDOWN: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
-
-    fn remembered_mute(path: &str) -> bool {
-        MUTE_BY_PATH
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .and_then(|m| m.get(path).copied())
-            .unwrap_or(false)
-    }
-
-    fn remember_mute(path: &str, mute: Option<bool>) {
-        let mut guard = MUTE_BY_PATH.lock().unwrap_or_else(|e| e.into_inner());
-        let map = guard.get_or_insert_with(HashMap::new);
-        match mute {
-            Some(m) => {
-                map.insert(path.to_string(), m);
-            }
-            None => {
-                map.remove(path);
-            }
-        }
-    }
 
     pub fn start(app: AppHandle) {
         let (tx, rx) = mpsc::channel::<Msg>();
@@ -397,12 +471,17 @@ mod hid {
         send(Msg::Muted(muted));
     }
 
+    pub fn on_call_held(held: bool) {
+        send(Msg::Held(held));
+    }
+
     fn open_devices() -> Vec<Arc<Device>> {
         DEVICES.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// The control thread: applies call states and the page's mute to every
-    /// open headset and looks for newly plugged-in ones every few seconds.
+    /// The control thread: applies call states and the page's mute and hold
+    /// to every open headset and looks for newly plugged-in ones every few
+    /// seconds.
     fn control(app: AppHandle, rx: mpsc::Receiver<Msg>) {
         let mut current = CallState::default();
         let mut not_headsets: HashSet<String> = HashSet::new();
@@ -414,13 +493,15 @@ mod hid {
                     // The page's signals arrive in bursts (a ring starts as
                     // "call active" a moment before "ringing"): act on the
                     // state once it has held still for STATE_SETTLE. A mute
-                    // report that arrives meanwhile goes on after the state,
-                    // so the new state's mute reset can't undo it.
+                    // or hold report that arrives meanwhile goes on after the
+                    // state, so the new state's reset can't undo it.
                     let mut muted: Option<bool> = None;
+                    let mut held: Option<bool> = None;
                     while let Ok(next) = rx.recv_timeout(super::STATE_SETTLE) {
                         match next {
                             Msg::State(s) => state = s,
                             Msg::Muted(m) => muted = Some(m),
+                            Msg::Held(h) => held = Some(h),
                         }
                     }
                     if state != current {
@@ -434,10 +515,20 @@ mod hid {
                             set_muted(&dev, m);
                         }
                     }
+                    if let Some(h) = held {
+                        for dev in open_devices() {
+                            set_held(&dev, h);
+                        }
+                    }
                 }
                 Ok(Msg::Muted(m)) => {
                     for dev in open_devices() {
                         set_muted(&dev, m);
+                    }
+                }
+                Ok(Msg::Held(h)) => {
+                    for dev in open_devices() {
+                        set_held(&dev, h);
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -458,37 +549,53 @@ mod hid {
             // The call is ours while VISTA's call is live. Any other new
             // state ends that, including a ring that ended after this handset
             // lifted to answer it but never connected: putting the handset
-            // down then is no hang-up press (logic::HookTracker).
-            st.buttons.hook.call_live(state.active, now);
-            // Every ring and every call starts unmuted (unless the Phone page
-            // last reported Amazon muted: mute_at_start); a held Line Busy
-            // Tone press has nothing left to reject.
-            st.buttons.new_state();
-            let mute = mute_at_start(state, super::call_muted());
-            st.buttons.mute = mute;
-            remember_mute(&dev.path, if mute { Some(true) } else { None });
+            // down then is no hang-up press (logic::HookTracker). Every ring
+            // and every call starts unmuted and off hold unless the Phone page
+            // last reported otherwise (mute_at_start, held_at_start); a held
+            // Line Busy Tone press, an unanswered mute request and a number
+            // being typed on the phone are dropped.
+            st.buttons
+                .begin_state(state, super::call_muted(), super::call_held(), now);
         }
         st.state = state;
-        let lights = lights_for(state, st.buttons.mute);
+        let lights = st.buttons.lights(state);
         write_lights(dev, &mut st, lights, false);
     }
 
     /// The Phone page reported Amazon's mute: SET this headset's mute to it
     /// while VISTA's call is live here, and write the Mute light if it
-    /// changed. Between calls nothing changes.
+    /// changed (C1': the only way the Mute light ever changes during a
+    /// call). Between calls nothing changes.
     fn set_muted(dev: &Device, muted: bool) {
         let mut st = dev.st.lock().unwrap_or_else(|e| e.into_inner());
         let state = st.state;
         if !st.buttons.set_mute_from_call(muted, state) {
-            return; // no live call here, or already so (a press's echo)
+            return; // no live call here, or already so
         }
-        remember_mute(&dev.path, Some(muted));
         log(format!(
             "{}: mute {} (the Phone page's mute)",
             dev.name,
             if muted { "on" } else { "off" }
         ));
-        let lights = lights_for(state, muted);
+        let lights = st.buttons.lights(state);
+        write_lights(dev, &mut st, lights, false);
+    }
+
+    /// The Phone page reported its caller on hold or not: SET this headset's
+    /// hold while VISTA's call is live here, and write the lights if it
+    /// changed (the Hold light; a desk phone's Off-Hook with the handset down).
+    fn set_held(dev: &Device, held: bool) {
+        let mut st = dev.st.lock().unwrap_or_else(|e| e.into_inner());
+        let state = st.state;
+        if !st.buttons.set_held_from_call(held, state) {
+            return; // no live call here, or already so
+        }
+        log(format!(
+            "{}: caller {} (the Phone page's hold)",
+            dev.name,
+            if held { "on hold" } else { "off hold" }
+        ));
+        let lights = st.buttons.lights(state);
         write_lights(dev, &mut st, lights, false);
     }
 
@@ -535,6 +642,9 @@ mod hid {
             if out.mute && lights.mute {
                 on.push(LED_MUTE);
             }
+            if out.hold && lights.hold {
+                on.push(LED_HOLD);
+            }
             if !on.is_empty() {
                 let mut n = on.len() as u32;
                 // SAFETY: valid buffers; the routine writes within `len` bytes.
@@ -577,8 +687,8 @@ mod hid {
             return; // nothing changed on the headset: keep what we knew
         }
         log(format!(
-            "{}: lights ring={} off_hook={} mute={}",
-            dev.name, lights.ring, lights.off_hook, lights.mute
+            "{}: lights ring={} off_hook={} mute={} hold={}",
+            dev.name, lights.ring, lights.off_hook, lights.mute, lights.hold
         ));
         st.buttons.hook.sent(lights.off_hook);
         st.lights = Some(lights);
@@ -681,20 +791,21 @@ mod hid {
                     let dev: Arc<Device> = Arc::from(dev);
                     log(describe(&dev));
                     {
-                        // Seen mid-call (a replug, a wake): it keeps the mute
-                        // the person chose (Amazon's, once the Phone page
-                        // reports it), and the state of the call.
+                        // Seen mid-call (a replug, a wake): it shows the
+                        // call's mute and hold as the Phone page last reported
+                        // them, and its first report only teaches where the
+                        // handset is: it never hangs up by itself before the
+                        // handset has been seen up (G23, HookTracker::found).
                         let mut st = dev.st.lock().unwrap_or_else(|e| e.into_inner());
-                        st.buttons.hook.assume(current.active);
                         st.state = current;
-                        st.buttons.mute = current.active
-                            && super::call_muted().unwrap_or_else(|| remembered_mute(&key));
-                        if current.active {
-                            st.buttons.hook.call_live(true, Instant::now());
-                            let lights = lights_for(current, st.buttons.mute);
-                            write_lights(&dev, &mut st, lights, false);
-                        } else if current.ringing {
-                            let lights = lights_for(current, false);
+                        st.buttons.found(
+                            current,
+                            super::call_muted(),
+                            super::call_held(),
+                            Instant::now(),
+                        );
+                        if current.active || current.ringing {
+                            let lights = st.buttons.lights(current);
                             write_lights(&dev, &mut st, lights, false);
                         }
                     }
@@ -811,6 +922,7 @@ mod hid {
                         ring: false,
                         off_hook: false,
                         mute: false,
+                        hold: false,
                     });
                     outs.len() - 1
                 }
@@ -818,8 +930,9 @@ mod hid {
             outs[at].ring |= covers(c, LED_RING);
             outs[at].off_hook |= covers(c, LED_OFF_HOOK);
             outs[at].mute |= covers(c, LED_MUTE);
+            outs[at].hold |= covers(c, LED_HOLD);
         }
-        outs.retain(|o| o.ring || o.off_hook || o.mute);
+        outs.retain(|o| o.ring || o.off_hook || o.mute || o.hold);
         let hook = find(PAGE_TELEPHONY, TEL_HOOK_SWITCH);
         // A desk phone (a dial pad, or the MP45 by USB id) puts its handset
         // on a cradle; a headset's absolute Hook Switch is a toggle. No hook
@@ -845,6 +958,7 @@ mod hid {
             busy: find(PAGE_TELEPHONY, TEL_LINE_BUSY_TONE),
             drop: find(PAGE_TELEPHONY, TEL_DROP),
             flash: find(PAGE_TELEPHONY, TEL_FLASH),
+            keys: find(PAGE_TELEPHONY, TEL_PHONE_KEY_0),
             outputs: outs,
             pre,
             st: Mutex::new(DevState {
@@ -852,6 +966,7 @@ mod hid {
                 lights: None,
                 state: CallState::default(),
                 logged: HashMap::new(),
+                tick_at: None,
             }),
         }))
     }
@@ -897,11 +1012,12 @@ mod hid {
             .iter()
             .map(|o| {
                 format!(
-                    "report {}:{}{}{}",
+                    "report {}:{}{}{}{}",
                     o.report_id,
                     if o.ring { " ring" } else { "" },
                     if o.off_hook { " off-hook" } else { "" },
-                    if o.mute { " mute" } else { "" }
+                    if o.mute { " mute" } else { "" },
+                    if o.hold { " hold" } else { "" }
                 )
             })
             .collect();
@@ -914,7 +1030,7 @@ mod hid {
             (Some(_), HookKind::Momentary) => " = headset button",
         };
         format!(
-            "found {} (telephony usage {:#04x}; input {} B, output {} B): hook switch {}{}, phone mute {}, line busy {}, drop {}, flash {}; lights [{}]{}",
+            "found {} (telephony usage {:#04x}; input {} B, output {} B): hook switch {}{}, phone mute {}, line busy {}, drop {}, flash {}, keypad {}; lights [{}]{}",
             dev.name,
             dev.caps.Usage,
             dev.caps.InputReportByteLength,
@@ -925,6 +1041,7 @@ mod hid {
             at(dev.busy),
             at(dev.drop),
             at(dev.flash),
+            at(dev.keys),
             outs.join("; "),
             if dev.write.is_none() { " (lights unavailable)" } else { "" }
         )
@@ -988,7 +1105,9 @@ mod hid {
         Some(list)
     }
 
-    /// Every pressed usage in the report, any page, for the log.
+    /// Every pressed usage in the report, any page, for the log. A phone
+    /// keypad key shows only as "key", never which one (G10: the 12-03 log
+    /// held a typed number twice).
     fn all_pressed(dev: &Device, report: &[u8], max: u32) -> String {
         let mut list = vec![USAGE_AND_PAGE::default(); max as usize];
         let mut n = max;
@@ -1006,11 +1125,11 @@ mod hid {
         if st != HIDP_STATUS_SUCCESS {
             return format!("(unparsed {:#x})", st.0);
         }
-        list[..n as usize]
+        let pairs: Vec<(u16, u16)> = list[..n as usize]
             .iter()
-            .map(|u| format!("{:02x}:{:02x}", u.UsagePage, u.Usage))
-            .collect::<Vec<_>>()
-            .join(" ")
+            .map(|u| (u.UsagePage, u.Usage))
+            .collect();
+        usages_for_log(&pairs)
     }
 
     fn on_report(app: &AppHandle, dev: &Arc<Device>, report: &mut [u8], max: u32) {
@@ -1034,23 +1153,14 @@ mod hid {
             busy: mine(dev.busy),
             drop: mine(dev.drop),
             flash: mine(dev.flash),
+            keys: mine(dev.keys),
         };
         let out = st
             .buttons
             .report(carries, tel.as_deref().unwrap_or(&[]), state, now);
-        // The mute to hand the Phone page (0.3.7), once the lock is let go.
-        let mut mute_for_page: Option<bool> = None;
-        if out.mute_changed {
-            let mute = st.buttons.mute;
-            remember_mute(&dev.path, Some(mute));
-            // Echo it to the Mute light at once: a Teams-style phone (the
-            // MP45) waits for the host's light. Since 0.3.7 the page also
-            // mutes Amazon (the MP45 mutes nothing itself, 2026-12-03); the
-            // 11-20 design left mute on the headset.
-            let lights = lights_for(st.state, mute);
-            write_lights(dev, &mut st, lights, false);
-            mute_for_page = Some(mute);
-        }
+        // A mute key press never touches the Mute light (C1'): it asks the
+        // Phone page, and the light changes when the page answers
+        // (set_muted).
         if out.answering {
             // Answering: tell the headset at once, as Teams does. A headset
             // waiting for that answer could otherwise drop back on-hook before
@@ -1059,10 +1169,21 @@ mod hid {
                 ring: false,
                 off_hook: true,
                 mute: false,
+                hold: false,
             };
             write_lights(dev, &mut st, lights, false);
+        } else if state.active && st.buttons.held() {
+            // The caller is on hold: a desk phone's Off-Hook follows its
+            // handset (off while it is down, back on at once when it is
+            // lifted to take the caller back). Unchanged lights are not sent.
+            let lights = st.buttons.lights(state);
+            write_lights(dev, &mut st, lights, false);
         }
+        schedule_keys(app, dev, &mut st, out.wake);
+        let caller_held = st.buttons.held();
         let presses = out.presses;
+        let keys = out.keys;
+        let key_notes = out.key_notes;
         drop(st);
         if changed || !presses.is_empty() {
             log(format!(
@@ -1070,12 +1191,44 @@ mod hid {
                 dev.name, state.ringing, state.active
             ));
         }
-        if let Some(on) = mute_for_page {
-            mute_to_page(app, on, "usb headset");
+        for note in key_notes {
+            log(format!("{}: {note}", dev.name));
         }
+        if let Some(on) = out.mute_request {
+            mute_to_page(app, on, "usb headset");
+            // The page answers through window.__VISTA_CALL_MUTED. Without an
+            // answer the light stays as the page last confirmed: logged.
+            let asked = Arc::clone(dev);
+            let _ = std::thread::Builder::new()
+                .name("headset-hid-mute".into())
+                .spawn(move || {
+                    std::thread::sleep(MUTE_ANSWER);
+                    let unanswered = asked
+                        .st
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .buttons
+                        .mute_unanswered(now);
+                    if let Some(muted) = unanswered {
+                        log(format!(
+                            "{}: no answer from the Phone page to the mute key within a second: the Mute light stays {}",
+                            asked.name,
+                            if muted { "on" } else { "off" }
+                        ));
+                    }
+                });
+        }
+        key_work(app, keys);
         if presses.contains(&Press::Hangup) {
             log(format!(
-                "{}: handset down on the call: hang up (no settle, past the gate)",
+                "{}: handset down on the call: hang up (no settle, past the gate){}",
+                dev.name,
+                if caller_held { "; the caller is on hold: the page keeps the hold" } else { "" }
+            ));
+        }
+        if presses.contains(&Press::Resume) {
+            log(format!(
+                "{}: handset lifted with the caller on hold: take the caller back",
                 dev.name
             ));
         }
@@ -1120,16 +1273,81 @@ mod hid {
                 if st.state.ringing && !st.state.active {
                     return;
                 }
-                let lights = lights_for(st.state, st.buttons.mute);
+                let state = st.state;
+                let lights = st.buttons.lights(state);
                 write_lights(&resync, &mut st, lights, true);
             });
         for press in presses {
             fire(app, press, "usb headset");
         }
     }
+
+    /// The keypad's timers (logic::DialCollector, `Outcome::wake`): run
+    /// Buttons::tick at `wake` on a short timer thread. One timer at a time
+    /// is enough: a tick at any moment is safe (it only acts on what is due),
+    /// and every tick sets the next timer from its own wake. A set timer that
+    /// runs no later than `wake` covers it; an earlier wake gets its own.
+    fn schedule_keys(
+        app: &AppHandle,
+        dev: &Arc<Device>,
+        st: &mut DevState,
+        wake: Option<Instant>,
+    ) {
+        let Some(wake) = wake else {
+            return;
+        };
+        let now = Instant::now();
+        if st
+            .tick_at
+            .is_some_and(|at| at <= wake && now < at + KEY_TIMER_STALE)
+        {
+            return;
+        }
+        st.tick_at = Some(wake);
+        let dev2 = Arc::clone(dev);
+        let app2 = app.clone();
+        let spawned = std::thread::Builder::new()
+            .name("headset-hid-keys".into())
+            .spawn(move || {
+                std::thread::sleep(wake.saturating_duration_since(Instant::now()));
+                key_tick(&app2, &dev2, wake);
+            });
+        if spawned.is_err() {
+            st.tick_at = None;
+            log(format!("{}: keypad timer could not start", dev.name));
+        }
+    }
+
+    /// A keypad timer ran (set for `due`): the keypad's due work, then the
+    /// next timer.
+    fn key_tick(app: &AppHandle, dev: &Arc<Device>, due: Instant) {
+        let mut st = dev.st.lock().unwrap_or_else(|e| e.into_inner());
+        if st.tick_at == Some(due) {
+            st.tick_at = None;
+        }
+        let state = st.state;
+        let out = st.buttons.tick(state, Instant::now());
+        schedule_keys(app, dev, &mut st, out.wake);
+        drop(st);
+        for note in out.key_notes {
+            log(format!("{}: {note}", dev.name));
+        }
+        key_work(app, out.keys);
+    }
+
+    /// Hand the keypad's work to the Phone page: a number to dial, keypad
+    /// tones. Logged by the shell in fixed words only (never a digit).
+    fn key_work(app: &AppHandle, keys: Vec<KeyAction>) {
+        for key in keys {
+            match key {
+                KeyAction::Dial(digits) => dial_to_page(app, digits),
+                KeyAction::Dtmf(c) => dtmf_to_page(app, c),
+            }
+        }
+    }
 }
 
-// ─── Route 2 (experiment): Windows' own Bluetooth (CallControl) ─────
+/ ─── Route 2 (experiment): Windows' own Bluetooth (CallControl) ─────
 
 #[cfg(windows)]
 mod call_control {
