@@ -67,6 +67,19 @@ jobs:
         shell: bash
         run: node scripts/check-versions.mjs "$GITHUB_REF_NAME"
 
+      - name: Unit tests (Phone-tab recovery rules)
+        # The same two test binaries the test build runs (test-build.yml), so a
+        # release can never ship rules that fail their own tests. Each links
+        # nothing of Tauri; building it compiles the app's library too, so a
+        # compile error stops here, before the release build.
+        # --locked: exactly the committed Cargo.lock.
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --test phone_recovery_logic
+
+      - name: Unit tests (headset buttons and lights)
+        # The pure headset rules in src-tauri/src/headset/logic.rs (hook
+        # tracker, press gate, cradle hang-up, mute, Line Busy Tone pairing).
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --test headset_logic
+
       - name: npm install
         run: npm install
 
