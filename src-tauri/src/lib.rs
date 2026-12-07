@@ -47,6 +47,12 @@ use tauri::{
 // whose page never arrived or died (see phone_recovery.rs).
 mod phone_recovery;
 
+// The Platform tab's navigation guard (v0.3.9): the tab can't be closed, so it
+// may only ever show Platform (plus the sign-in round trip and the flows that
+// return to it); every other page opens in the system browser. See
+// platform_nav.rs.
+mod platform_nav;
+
 // Production URL the first (Platform) tab loads. MUST be the Platform
 // host, not app.vistainterface.com.
 //
@@ -806,6 +812,19 @@ const _: () = {
     assert!(has_prefix(headset::HEADSET_NOTE_SENTINEL, p));
     assert!(has_prefix(RESTART_APP_SENTINEL, p));
 };
+// The Platform-tab guard's rule (platform_nav/logic.rs, std-only so it tests
+// without Tauri) spells the Platform host and the sentinel prefix out itself:
+// they must stay the very same strings as the shell's.
+const fn same_str(a: &str, b: &str) -> bool {
+    a.len() == b.len() && has_prefix(a, b)
+}
+const _: () = {
+    assert!(same_str(platform_nav::PLATFORM_HOST, PLATFORM_HOST));
+    assert!(same_str(
+        platform_nav::SENTINEL_PREFIX,
+        phone_recovery::SENTINEL_PREFIX
+    ));
+};
 
 // Label of the incoming-call pop-up window (local popup.html).
 const CALL_POPUP: &str = "call-popup";
@@ -1230,7 +1249,11 @@ pub fn run() {
                         later(&nav_plat_app, close_login_window);
                         return false;
                     }
-                    true
+                    // Everything else: the Platform tab only ever shows
+                    // Platform (v0.3.9, owner 2026-12-07). Other sites open in
+                    // the system browser; the Interface sign-in round trip
+                    // and the Stripe / Instagram / Connect flows stay.
+                    platform_nav::on_navigation(&nav_plat_app, nav_url)
                 });
             window.add_child(
                 content,
@@ -1242,6 +1265,10 @@ pub fn run() {
             // a trusted page actually asks for the microphone).
             #[cfg(windows)]
             attach_mic_handler(app.handle(), PLATFORM_TAB);
+            // Same-document navigations (a Next.js router.push) never reach
+            // on_navigation: the guard watches those too (v0.3.9).
+            #[cfg(windows)]
+            platform_nav::attach_soft_nav_watch(app.handle());
 
             // Seed tab state with the Platform tab active.
             app.manage(Mutex::new(TabState {

@@ -54,6 +54,14 @@ jobs:
         # (src-tauri/tests/headset_logic.rs) that links nothing of Tauri.
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml --test headset_logic
 
+      - name: Unit tests (Platform tab navigation guard)
+        # The pure rule in src-tauri/src/platform_nav/logic.rs (0.3.9): which
+        # top-level navigations the Platform tab may follow (Platform, the
+        # Interface sign-in round trip, Connect sign-in, Stripe and Instagram
+        # flows), which open in the browser, and the post-login restart. Same
+        # set-up as above: a test binary of its own that links nothing of Tauri.
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --test platform_nav_logic
+
       - name: npm install
         run: npm install
 

@@ -34,7 +34,11 @@ stay loaded, so switching is instant. (Full detail in the header of
   to Platform afterwards (see the `PRODUCTION_URL` comment in
   `lib.rs`). Opening POS / Messaging / any `/manage/*` page from the
   web app spawns a new tab; genuinely external links open in the
-  system browser. Every production deploy of vista-platform (AWS)
+  system browser. The Platform tab can't be closed, so it only ever
+  shows Platform (0.3.9, `platform_nav.rs`): a same-window link to
+  any other site opens in the system browser instead; the Interface
+  sign-in round trip, Connect sign-in and the Stripe / Instagram
+  connect flows still run in place. Every production deploy of vista-platform (AWS)
   updates the content for every installed desktop user, instantly.
   The only time we ship a new desktop binary is when something
   native changes (title bar, tabs, menus, tray, updater wiring, etc.).
