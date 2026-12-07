@@ -31,6 +31,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::Duration;
 
+// Which pages get the microphone without a prompt (0.3.9): mic_trust.rs.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod mic_trust;
+
 // The headset's call button answers and hangs up calls (owner 2026-11-20).
 mod headset;
 // `Manager` brings get_webview / get_window / state / manage into scope;
@@ -3091,9 +3095,9 @@ fn attach_mic_handler(app: &AppHandle, label: &str) {
                     let mut uri = PWSTR::null();
                     args.Uri(&mut uri)?;
                     let uri = take_pwstr(uri);
-                    let trusted = uri.starts_with("https://platform.vistainterface.com")
-                        || uri.contains(".my.connect.aws")
-                        || uri.contains(".awsapps.com");
+                    // 0.3.9: the real host, not a prefix / substring test
+                    // (a look-alike host used to pass). See mic_trust.rs.
+                    let trusted = mic_trust::mic_trusted(&uri);
                     if trusted {
                         args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW)?;
                         // Best effort — see the #4740 caveat above.

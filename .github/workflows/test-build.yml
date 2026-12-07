@@ -62,6 +62,12 @@ jobs:
         # set-up as above: a test binary of its own that links nothing of Tauri.
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml --test platform_nav_logic
 
+      - name: Unit tests (microphone trust)
+        # The pure rule in src-tauri/src/mic_trust.rs (0.3.9): only VISTA
+        # Platform and Amazon Connect softphone hosts get the microphone
+        # without a prompt, by real host (no look-alikes).
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --test mic_trust_logic
+
       - name: npm install
         run: npm install
 
