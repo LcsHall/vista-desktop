@@ -57,6 +57,10 @@ mod phone_recovery;
 // platform_nav.rs.
 mod platform_nav;
 
+// "Use this computer as a desk phone" (phone by device, 2026-12-09): the
+// computer's desk-phone key and window.__VISTA_DEVICE__. See phone_device.rs.
+mod phone_device;
+
 // Production URL the first (Platform) tab loads. MUST be the Platform
 // host, not app.vistainterface.com.
 //
@@ -815,6 +819,7 @@ const _: () = {
     assert!(has_prefix(CALL_HELD_SENTINEL, p));
     assert!(has_prefix(headset::HEADSET_NOTE_SENTINEL, p));
     assert!(has_prefix(RESTART_APP_SENTINEL, p));
+    assert!(has_prefix(phone_device::SENTINEL, p));
 };
 // The Platform-tab guard's rule (platform_nav/logic.rs, std-only so it tests
 // without Tauri) spells the Platform host and the sentinel prefix out itself:
@@ -888,6 +893,18 @@ const VOICE_BRIDGE_SCRIPT: &str = r#"(function () {
 /// `.safe = true` (0.3.8) tells the page this app holds a restart for a ring,
 /// a payment screen and a shut-down and hands the Phone tab on
 /// (phone_recovery::page_restart); the page never asks an older app.
+/// window.__VISTA_DEVICE__ for a webview being built now: the key as stored at
+/// this moment (a page that sets a new one keeps it in its own copy; later
+/// pages get the new one from here).
+fn device_bridge_script() -> String {
+    phone_device::bridge_script(
+        PLATFORM_HOST,
+        restart_token(),
+        phone_device::current().as_deref(),
+        &phone_device::hostname(),
+    )
+}
+
 fn restart_bridge_script() -> String {
     format!(
         "(function () {{\n  if (window.top !== window || location.origin !== 'https://{host}') return;\n  var token = '{token}';\n  window.__VISTA_RESTART_APP = function () {{\n    window.open('{sentinel}' + token);\n  }};\n  window.__VISTA_RESTART_APP.safe = true;\n}})();",
@@ -1195,6 +1212,10 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            // This computer's desk-phone key, if it is one (phone_device.rs).
+            if let Ok(dir) = app.path().app_local_data_dir() {
+                phone_device::load(&dir);
+            }
             let window = WindowBuilder::new(app, "main")
                 .title("Vista Platform")
                 .inner_size(INITIAL_WIDTH, INITIAL_HEIGHT)
@@ -1230,13 +1251,14 @@ pub fn run() {
                 // every webview automatically, ahead of the dialog plugin's.
                 // desktop_marker_script() must stay FIRST: the dialog
                 // diagnostic reads window.__VISTA_DESKTOP__ for the version.
-                // 4 placeholders, 4 args.
+                // 5 placeholders, 5 args.
                 .initialization_script(format!(
-                    "{}{}{}{}",
+                    "{}{}{}{}{}",
                     desktop_marker_script(),
                     DIALOG_GLOBALS_SCRIPT,
                     VOICE_BRIDGE_SCRIPT,
-                    restart_bridge_script()
+                    restart_bridge_script(),
+                    device_bridge_script()
                 ))
                 .on_new_window(move |url, _features| decide_new_window(&nw_app, PLATFORM_TAB, url))
                 .on_navigation(move |nav_url| {
@@ -1551,6 +1573,22 @@ fn on_engine_exit(
 /// The restart sentinel: accepted only from the Platform tab or a Phone tab
 /// whose page is on the Platform origin, carrying this launch's token, and
 /// never during a live call.
+/// Who may set or clear the desk-phone key: the Platform tab or a Phone tab,
+/// whose page is on the Platform origin right now (the launch token is checked
+/// by phone_device::parse). Unlike a restart, a live call does not refuse it.
+fn device_key_allowed(app: &AppHandle, from: &str) -> bool {
+    let phone_or_platform = from == PLATFORM_TAB || {
+        let s = app.state::<Mutex<TabState>>();
+        let s = s.lock().unwrap();
+        s.voice.iter().any(|v| v == from)
+    };
+    phone_or_platform
+        && app
+            .get_webview(from)
+            .and_then(|wv| wv.url().ok())
+            .is_some_and(|url| url.scheme() == "https" && url.host_str() == Some(PLATFORM_HOST))
+}
+
 fn restart_allowed(app: &AppHandle, from: &str, token: &str) -> bool {
     if token != restart_token() || CALL_ACTIVE.load(Ordering::SeqCst) {
         return false;
@@ -1790,6 +1828,20 @@ fn decide_new_window(app: &AppHandle, from: &str, url: Url) -> NewWindowResponse
         // Who asked matters: it force-closes the Phone tab (v0.3.3).
         let from = from.to_string();
         later(app, move |app| reconnect_voice(app, &from));
+        return NewWindowResponse::Deny;
+    }
+    if let Some(rest) = url.as_str().strip_prefix(phone_device::SENTINEL) {
+        // The desk-phone key (phone_device.rs): this launch's token, and only
+        // from the Platform tab or a Phone tab on the Platform origin.
+        if device_key_allowed(app, from) {
+            if let Some(req) = phone_device::parse(rest, restart_token()) {
+                if let Ok(dir) = app.path().app_local_data_dir() {
+                    if let Err(e) = phone_device::apply(&dir, req) {
+                        eprintln!("[vista] desk phone key not saved: {e}");
+                    }
+                }
+            }
+        }
         return NewWindowResponse::Deny;
     }
     if let Some(token) = url.as_str().strip_prefix(RESTART_APP_SENTINEL) {
@@ -2462,14 +2514,15 @@ fn open_tab_ex(app: &AppHandle, url: Url, background: bool, pin_owner: Option<St
         // give the softphone page its call-active hook (and the Platform-only
         // restart hook). desktop_marker_script() stays FIRST so the dialog
         // diagnostic can read the app version off window.__VISTA_DESKTOP__.
-        // 5 placeholders, 5 args.
+        // 6 placeholders, 6 args.
         .initialization_script(format!(
-            "{}{}{}{}{}",
+            "{}{}{}{}{}{}",
             desktop_marker_script(),
             DIALOG_GLOBALS_SCRIPT,
             CLOSE_BRIDGE_SCRIPT,
             VOICE_BRIDGE_SCRIPT,
-            restart_bridge_script()
+            restart_bridge_script(),
+            device_bridge_script()
         ))
         .on_navigation(move |nav_url| {
             if nav_url.as_str().starts_with(CLOSE_SENTINEL) {
