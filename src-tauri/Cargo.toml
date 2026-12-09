@@ -1,6 +1,6 @@
 [package]
 name = "vista-platform"
-version = "0.3.9"
+version = "0.3.10"
 description = "Vista Platform desktop app"
 authors = ["Vista Interface"]
 edition = "2021"
