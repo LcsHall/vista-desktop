@@ -78,12 +78,12 @@ use tauri::{AppHandle, Manager, Url};
 // shared with lib.rs.
 pub(crate) use self::logic::{is_vista_id, PLATFORM_HOST, SENTINEL_PREFIX};
 use self::logic::{
-    handoff_json, history_from_read, history_json, install_held_line, is_payment_path,
+    handoff_json, history_from_read, history_json, idle_hold, install_held_line, is_payment_path,
     normalize_history, page_restart_hold, parse_handoff, parse_history, restart_decision,
     safety_hold, split_owner, unambiguous, utc_stamp, voice_url_for_owner, Action, ContentEvt,
     HistoryRead, HoldLog, NavDone, NavStart, ProbeOutcome, RestartHold, Snapshot, Trigger, Watch,
-    INSTALL_ANSWER_TIMEOUT, INSTALL_CHECK_EVERY, INSTALL_POLL, PERIOD, REBUILD_GAP_MS, RESTART_CAP,
-    RESTART_COOLDOWN_MS, TICK,
+    CardIdle, CARD_IDLE_JS, CARD_IDLE_WAIT_MS, INSTALL_ANSWER_TIMEOUT, INSTALL_CHECK_EVERY,
+    INSTALL_POLL, PERIOD, REBUILD_GAP_MS, RESTART_CAP, RESTART_COOLDOWN_MS, TICK,
 };
 
 use super::{
@@ -94,6 +94,12 @@ use super::{
 };
 
 static WATCH: Mutex<Watch> = Mutex::new(Watch::new());
+/// What the open payment screens last said (logic::CardIdle). Like WATCH,
+/// never held while calling into Tauri or WebView2.
+static CARD_IDLE: Mutex<CardIdle> = Mutex::new(CardIdle::new());
+/// What to decide once the payment screens answered, with its round.
+static CARD_IDLE_THEN: Mutex<Option<(u64, AfterCardIdle)>> = Mutex::new(None);
+type AfterCardIdle = Box<dyn FnOnce(&AppHandle) + Send>;
 /// One generation per Phone web view: events and probe answers from a replaced
 /// web view never count for its successor.
 static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
@@ -988,13 +994,124 @@ fn platform_on_phone_page(app: &AppHandle) -> bool {
 /// Any web view of the app (the Platform tab, any other tab, any window) shows
 /// a Platform screen that can start a card-reader charge (v0.3.4: the POS, an
 /// appointment checkout; logic::is_payment_path). Main thread, like every
-/// wv.url() read in lib.rs. The address is only matched, never logged.
+/// wv.url() read in lib.rs. The address is only matched, never logged. A
+/// screen that said a moment ago that no card is being charged doesn't count
+/// (owner 12-06; ask_card_idle, logic::CardIdle).
 fn payment_page_open(app: &AppHandle) -> bool {
-    app.webviews()
-        .into_values()
-        .filter_map(|wv| wv.url().ok())
-        .any(|u| u.host_str() == Some(PLATFORM_HOST) && is_payment_path(u.path()))
+    let screens = payment_screens(app);
+    if screens.is_empty() {
+        return false;
+    }
+    let now = Instant::now();
+    let said = CARD_IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    screens
+        .iter()
+        .any(|(label, address)| !said.clear(now, label, address))
 }
+
+/// The web views on a payment screen now: (label, address). Main thread.
+fn payment_screens(app: &AppHandle) -> Vec<(String, String)> {
+    app.webviews()
+        .into_iter()
+        .filter_map(|(label, wv)| Some((label, wv.url().ok()?)))
+        .filter(|(_, u)| u.host_str() == Some(PLATFORM_HOST) && is_payment_path(u.path()))
+        .map(|(label, u)| (label, u.to_string()))
+        .collect()
+}
+
+/// Ask every open payment screen whether a card is being charged, then run
+/// `then` on the main thread: right after the last answer, or after
+/// CARD_IDLE_WAIT_MS without one. `then` makes the whole decision again
+/// (calls, idle time, payment screens, shut-down), so an answer can only lift
+/// the payment hold, never anything else, and a page that says nothing holds
+/// as before. No payment screen open: `then` runs at once. Main thread.
+fn ask_card_idle(app: &AppHandle, then: impl FnOnce(&AppHandle) + Send + 'static) {
+    let screens = payment_screens(app);
+    if screens.is_empty() {
+        then(app);
+        return;
+    }
+    let round = CARD_IDLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .ask(Instant::now(), screens.clone());
+    *CARD_IDLE_THEN.lock().unwrap_or_else(|e| e.into_inner()) = Some((round, Box::new(then)));
+    for (label, _) in screens {
+        send_card_idle(app, label, round);
+    }
+    later_after(app, CARD_IDLE_WAIT_MS, move |app| decide_after_card_idle(app, round));
+}
+
+/// One payment screen answered (None: it couldn't be asked). Main thread.
+fn on_card_idle(app: &AppHandle, label: &str, round: u64, json: Option<&str>) {
+    let last = CARD_IDLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .answer(round, label, json);
+    if last {
+        decide_after_card_idle(app, round);
+    }
+}
+
+fn decide_after_card_idle(app: &AppHandle, round: u64) {
+    if !CARD_IDLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .close(round)
+    {
+        return; // decided already, or a newer question replaced this one
+    }
+    let then = {
+        let mut slot = CARD_IDLE_THEN.lock().unwrap_or_else(|e| e.into_inner());
+        match slot.take() {
+            Some((r, then)) if r == round => Some(then),
+            other => {
+                *slot = other;
+                None
+            }
+        }
+    };
+    if let Some(then) = then {
+        guarded("card-idle", (), || then(app));
+    }
+}
+
+/// The question itself, in the screen's main frame (as send_probe does it).
+#[cfg(windows)]
+fn send_card_idle(app: &AppHandle, label: String, round: u64) {
+    use webview2_com::ExecuteScriptCompletedHandler;
+    use windows::core::HSTRING;
+
+    let Some(webview) = app.get_webview(&label) else {
+        later(app, move |app| on_card_idle(app, &label, round, None));
+        return;
+    };
+    let app_cb = app.clone();
+    // A failure to ask needs no word: the wait runs out and the screen holds.
+    let _ = webview.with_webview(move |platform_webview| {
+        // SAFETY: as in send_probe. ExecuteScript returns at once; its
+        // completion handler runs later on the UI thread and only queues work.
+        unsafe {
+            let Ok(core) = platform_webview.controller().CoreWebView2() else {
+                return;
+            };
+            let handler = ExecuteScriptCompletedHandler::create(Box::new(move |result, json| {
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    let label = label.clone();
+                    let json = result.is_ok().then_some(json);
+                    later(&app_cb, move |app| {
+                        on_card_idle(app, &label, round, json.as_deref())
+                    });
+                }));
+                Ok(())
+            }));
+            let _ = core.ExecuteScript(&HSTRING::from(CARD_IDLE_JS), &handler);
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn send_card_idle(_app: &AppHandle, _label: String, _round: u64) {}
 
 // ─── The restart ("Only when safe") ──────────────────────────────────
 
@@ -1021,10 +1138,25 @@ fn phone_owner(app: &AppHandle) -> Option<String> {
     })
 }
 
+/// The restart, asked for by the tick. An open payment screen is asked first
+/// whether a card is being charged, but only when that is all that could hold
+/// it: with a call, a ring or someone at the computer it is held right here.
+fn try_restart(app: &AppHandle) {
+    let only_payment = safety_hold_now(app, idle_ms_now()) == Some("payment-page")
+        && idle_hold(idle_ms_now(), false).is_none();
+    // Never in the way of a page's own Reconnect that is being asked about.
+    let asking = CARD_IDLE.lock().unwrap_or_else(|e| e.into_inner()).asking();
+    if only_payment && !asking {
+        ask_card_idle(app, try_restart_now);
+    } else {
+        try_restart_now(app);
+    }
+}
+
 /// Restart now if it is safe; otherwise log why not (throttled) and let the
 /// tick ask again. Every check and begin_exit run in this one main-thread
 /// turn, so nothing can change in between.
-fn try_restart(app: &AppHandle) {
+fn try_restart_now(app: &AppHandle) {
     let now = Instant::now();
     let Some(reason) = with_watch(|w| w.restart_reason()) else {
         return; // canceled meanwhile
@@ -1076,8 +1208,8 @@ fn try_restart(app: &AppHandle) {
 /// app sticks on "Initializing", and only a fresh engine brings it up). lib.rs
 /// already checked the launch token and that the ask came from the Phone or
 /// Platform tab on the Platform origin (`from`, its label). Held for a call or
-/// a ring, a screen that can start a card-reader charge, or Windows shutting
-/// down (logic::page_restart_hold): logged, and the page that asked is told
+/// a ring, a payment screen that doesn't say no card is being charged
+/// (ask_card_idle), or Windows shutting down (logic::page_restart_hold): logged, and the page that asked is told
 /// why (window.__VISTA_RESTART_HELD; on a payment screen it says to finish or
 /// close that screen, then press Reconnect: owner 2026-12-04). Otherwise like
 /// the automatic restart: the Phone tab handed to the
@@ -1087,6 +1219,17 @@ fn try_restart(app: &AppHandle) {
 /// cooldown or its 3-in-6-hours cap: the page keeps its own limit (3 in 10
 /// minutes, across copies). All in one main-thread turn.
 pub(crate) fn page_restart(app: &AppHandle, from: &str) {
+    let from = from.to_string();
+    guarded("page-restart", (), || {
+        if call_or_ringing() {
+            page_restart_now(app, &from); // held for the call: nothing to ask
+        } else {
+            ask_card_idle(app, move |app| page_restart_now(app, &from));
+        }
+    })
+}
+
+fn page_restart_now(app: &AppHandle, from: &str) {
     guarded("page-restart", (), || {
         if EXITING.load(Ordering::SeqCst) {
             return; // already quitting or restarting
