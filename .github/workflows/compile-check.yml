@@ -1,0 +1,57 @@
+name: Compile and test (no installer)
+# Compiles the app and runs its rule tests for one branch, and nothing else.
+# This repository is public, so it uses no secret, builds and signs no
+# installer, keeps no file or cache, and may only read the code.
+#
+# It starts on a push to the branch below and in no other way. Pushing here
+# needs write access. There is deliberately no pull_request trigger: a pull
+# request from somebody's copy of the repository can't start it. Don't add
+# one, and never pull_request_target (it hands outside code this repository's
+# secrets).
+
+on:
+  push:
+    branches:
+      - fix/t1228-leftovers
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compile-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    if: github.repository == 'LcsHall/vista-desktop'
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      # The only action used, pinned to an exact version. The read-only token
+      # isn't left behind for the build to find.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      # GitHub's Windows machines come with rustup.
+      - name: Rust
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc --version
+
+      # --locked: exactly the committed Cargo.lock.
+      - name: The app compiles
+        run: cargo check --locked --manifest-path src-tauri/Cargo.toml
+
+      - name: Rule tests
+        run: >-
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
+          --test phone_recovery_logic
+          --test headset_logic
+          --test platform_nav_logic
+          --test mic_trust_logic
+          --test phone_device_logic
