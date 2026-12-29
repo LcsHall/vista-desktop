@@ -861,6 +861,101 @@ pub fn is_payment_path(path: &str) -> bool {
     section == "pos" || section == "checkout"
 }
 
+// ─── Asking an open payment screen (owner 12-06) ─────────────────────
+//
+// An idle POS or checkout tab no longer holds a restart; a card being charged
+// does. The page knows (platform lib/desktopCardIdle.ts): right before VISTA
+// would close, every open payment screen is asked, and only a plain `true`
+// from each of them, for the very address it still shows, lets the restart
+// pass. No answer, an old page, a script error, a slow page, another word: all
+// count as charging, which is the rule from before (the payment screen holds).
+
+/// Run in a payment screen's main frame with ExecuteScript. Reads only.
+pub const CARD_IDLE_JS: &str = "(function(){try{return location.origin==='https://platform.vistainterface.com'&&typeof window.__VISTA_CARD_IDLE==='function'&&window.__VISTA_CARD_IDLE()===true}catch(e){return false}})()";
+
+/// How long an "idle" may be used. The restart is decided right after the last
+/// answer comes in; anything later asks again.
+pub const CARD_IDLE_FRESH: Duration = Duration::from_millis(1500);
+/// How long the pages get to answer before the decision runs without them.
+pub const CARD_IDLE_WAIT_MS: u64 = 1000;
+
+/// The payment screens that just said no card is being charged. Any other
+/// payment screen holds.
+#[derive(Debug, Default)]
+pub struct CardIdle {
+    /// This round: an answer to an earlier question never counts.
+    round: u64,
+    /// Asked and not answered yet: (web view label, the address it showed).
+    waiting: Vec<(String, String)>,
+    /// Said idle: (label, address, when it was ASKED, so a slow answer is old).
+    idle: Vec<(String, String, Instant)>,
+    asked: Option<Instant>,
+}
+
+impl CardIdle {
+    pub const fn new() -> Self {
+        CardIdle {
+            round: 0,
+            waiting: Vec::new(),
+            idle: Vec::new(),
+            asked: None,
+        }
+    }
+
+    /// A new question to these payment screens; every earlier answer is void.
+    pub fn ask(&mut self, now: Instant, screens: Vec<(String, String)>) -> u64 {
+        self.round += 1;
+        self.waiting = screens;
+        self.idle.clear();
+        self.asked = Some(now);
+        self.round
+    }
+
+    /// A question is out and not decided yet.
+    pub fn asking(&self) -> bool {
+        self.asked.is_some()
+    }
+
+    /// One screen's answer (ExecuteScript's JSON; None: the script failed).
+    /// true: that was the last one, decide now. Only `true` counts as idle.
+    pub fn answer(&mut self, round: u64, label: &str, json: Option<&str>) -> bool {
+        if round != self.round {
+            return false;
+        }
+        let Some(at) = self.waiting.iter().position(|(l, _)| l == label) else {
+            return false;
+        };
+        let (label, address) = self.waiting.swap_remove(at);
+        if let (Some("true"), Some(asked)) = (json.map(str::trim), self.asked) {
+            self.idle.push((label, address, asked));
+        }
+        self.waiting.is_empty()
+    }
+
+    /// This round's decision is due (the last answer came, or the wait is
+    /// over): true once per round.
+    pub fn close(&mut self, round: u64) -> bool {
+        if round != self.round || self.asked.is_none() {
+            return false;
+        }
+        self.asked = None;
+        self.waiting.clear();
+        true
+    }
+
+    /// A payment screen may be closed: it said idle in the last moments and
+    /// still shows the address it answered for.
+    pub fn clear(&self, now: Instant, label: &str, address: &str) -> bool {
+        self.idle.iter().any(|(l, a, asked)| {
+            l == label
+                && a == address
+                && now
+                    .checked_duration_since(*asked)
+                    .is_some_and(|d| d <= CARD_IDLE_FRESH)
+        })
+    }
+}
+
 /// How long nobody must have touched the computer before an automatic
 /// restart: 10 minutes, or an hour while a payment screen is open.
 pub fn restart_idle_needed_ms(payment_open: bool) -> u32 {
@@ -3319,6 +3414,68 @@ mod tests {
         for path in lookalikes {
             assert!(!is_payment_path(path), "{path}");
         }
+    }
+
+    #[test]
+    fn a_payment_screen_is_cleared_only_by_its_own_fresh_true() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let pos = ("tab-1".to_string(), "https://x/manage/a/pos".to_string());
+        let co = ("tab-2".to_string(), "https://x/manage/a/checkout/b".to_string());
+        let mut c = CardIdle::new();
+        // Never asked: holds.
+        assert!(!c.clear(t0, &pos.0, &pos.1));
+
+        let round = c.ask(t0, vec![pos.clone(), co.clone()]);
+        assert!(!c.clear(t0, &pos.0, &pos.1), "asked is not answered");
+        assert!(!c.answer(round, "tab-1", Some("true")), "one still to come");
+        assert!(c.clear(ms(100), &pos.0, &pos.1));
+        assert!(!c.clear(ms(100), &co.0, &co.1), "the other screen still holds");
+        assert!(c.answer(round, "tab-2", Some("true")), "the last one");
+        assert!(c.clear(ms(100), &co.0, &co.1));
+        assert!(c.asking());
+        assert!(c.close(round));
+        assert!(!c.asking());
+        assert!(!c.close(round), "one decision per round");
+
+        // It moved to another sale since, or is another tab: holds.
+        assert!(!c.clear(ms(100), &pos.0, "https://x/manage/a/pos?saleId=1"));
+        assert!(!c.clear(ms(100), "tab-9", &pos.1));
+        // Old: holds, counted from the question.
+        assert!(c.clear(t0 + CARD_IDLE_FRESH, &pos.0, &pos.1));
+        assert!(!c.clear(t0 + CARD_IDLE_FRESH + Duration::from_millis(1), &pos.0, &pos.1));
+        assert!(Duration::from_millis(CARD_IDLE_WAIT_MS) < CARD_IDLE_FRESH);
+        // A new question voids the old answers, and late ones never count.
+        let next = c.ask(ms(200), vec![pos.clone()]);
+        assert!(!c.clear(ms(200), &pos.0, &pos.1));
+        assert!(!c.answer(round, "tab-1", Some("true")));
+        assert!(!c.clear(ms(200), &pos.0, &pos.1));
+        assert!(!c.close(round));
+        assert!(c.close(next), "the wait ran out");
+        assert!(!c.answer(next, "tab-1", Some("true")), "after the decision");
+        assert!(!c.clear(ms(300), &pos.0, &pos.1));
+    }
+
+    #[test]
+    fn anything_but_a_plain_true_is_a_charge() {
+        let t0 = Instant::now();
+        for json in [
+            None,
+            Some("false"),
+            Some("null"),
+            Some(""),
+            Some("\"true\""),
+            Some("1"),
+            Some("{}"),
+            Some("truex"),
+        ] {
+            let mut c = CardIdle::new();
+            let round = c.ask(t0, vec![("t".into(), "u".into())]);
+            assert!(c.answer(round, "t", json), "{json:?}: still ends the wait");
+            assert!(!c.clear(t0, "t", "u"), "{json:?}");
+        }
+        assert!(CARD_IDLE_JS.contains("===true"));
+        assert!(CARD_IDLE_JS.contains(PLATFORM_HOST));
     }
 
     #[test]
